@@ -249,8 +249,6 @@ fun EditorScreen(uri: Uri, onBack: () -> Unit) {
     }
 }
 
-private fun Modifier.height(230.dp): Modifier = this.then(androidx.compose.foundation.layout.Modifier.heightIn240())
-
 @Composable
 private fun EditSlider(label: String, value: Float, range: ClosedFloatingPointRange<Float>, onChange: (Float) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {

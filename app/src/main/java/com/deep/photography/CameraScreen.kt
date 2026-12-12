@@ -216,6 +216,7 @@ fun CameraScreen(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 6.dp, horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            Pill(cc.look.label, cc.look != LookStyle.OFF, enabled = cc.mode != Mode.PRO && cc.mode.ext == null) { cc.cycleLook() }
             if (cc.hasFlash) {
                 val f = when (cc.flash) {
                     androidx.camera.core.ImageCapture.FLASH_MODE_AUTO -> "⚡Auto"
@@ -233,6 +234,7 @@ fun CameraScreen(
             Pill("Level", cc.showLevel) { cc.showLevel = !cc.showLevel }
             Pill("Steady", cc.steady) { cc.steady = !cc.steady }
             Pill("Auto-level", cc.autoStraighten) { cc.autoStraighten = !cc.autoStraighten }
+            Pill("Keep original", cc.keepOriginal, enabled = cc.lookActive) { cc.keepOriginal = !cc.keepOriginal }
             Pill("MAX MP", cc.highRes, enabled = cc.mode == Mode.PHOTO || cc.mode == Mode.PRO || cc.mode == Mode.SMART) { cc.toggleHighRes() }
             if (cc.mode == Mode.NIGHT && cc.minFocus > 0f) {
                 Pill("∞ Focus", cc.infinityFocus) {

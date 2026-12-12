@@ -13,6 +13,9 @@ Twice a second, Smart reads the viewfinder (brightness, clipping, snow, sky vs s
 
 The badge shows what it decided and why; tap it to lock the decision.
 
+## Lumen look (development)
+A sensor JPEG handed to third-party apps is flat. Every photo (all modes except Pro) is developed like a camera maker's pipeline would: adaptive black point, shadow lift, highlight roll-off, local contrast (CLAHE), vibrance that spares snow and skin, a scene-aware grade (warmer golden hour, cleaner snow, cooler blue hour) and output sharpening. **Vivid** (default) / **Natural** / **Off**. The untouched camera original is kept in `Pictures/Lumen/Originals`; in the editor, hold the photo to compare.
+
 Tuned for the **OnePlus Nord CE4** (50MP LYT-600 + OIS, 2x is a crop, 8MP ultra-wide); see Guide → Nord CE4 tips.
 
 ## Capture modes

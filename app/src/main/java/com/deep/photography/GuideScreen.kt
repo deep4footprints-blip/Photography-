@@ -40,7 +40,8 @@ fun GuideScreen(onApply: (Recipe) -> Unit, onLight: (Spot) -> Unit) {
                     "☺ Faces → focuses and meters on the face, lifts exposure if the face is dark",
                     "🌅 Golden hour → daylight white balance so the warm glow isn't 'corrected' away",
                     "Highlights clipping → lowers EV step by step until they're back",
-                    "Tilted shot → auto-levelled after capture (Auto-level)"
+                    "Tilted shot → auto-levelled after capture (Auto-level)",
+                    "Every photo is then developed (Look: Vivid / Natural): black point, shadow lift, highlight roll-off, local contrast, vibrance, scene grade, sharpening. The untouched camera original is kept in Pictures/Lumen/Originals."
                 ).forEach { Text("• $it", color = Color(0xFFDDDDDD), fontSize = 13.sp, modifier = Modifier.padding(vertical = 2.dp)) }
                 Text("Tap the SMART badge to lock its current choice. Your EV slider still adds on top.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
             }

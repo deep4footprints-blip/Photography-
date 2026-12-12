@@ -18,20 +18,21 @@ import kotlin.math.roundToInt
 /** Saving into Pictures/Lumen, listing our photos, and small per-photo metadata (tilt at capture, mode). */
 object Store {
     const val ALBUM = "Pictures/Lumen"
+    const val ORIGINALS = "Pictures/Lumen/Originals"
 
     fun newName(tag: String): String =
         "LUMEN_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date()) + "_" + tag
 
-    fun contentValues(name: String): ContentValues = ContentValues().apply {
+    fun contentValues(name: String, folder: String = ALBUM): ContentValues = ContentValues().apply {
         put(MediaStore.Images.Media.DISPLAY_NAME, "$name.jpg")
         put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-        put(MediaStore.Images.Media.RELATIVE_PATH, ALBUM)
+        put(MediaStore.Images.Media.RELATIVE_PATH, folder)
         put(MediaStore.Images.Media.DATE_TAKEN, System.currentTimeMillis())
     }
 
-    fun saveJpeg(ctx: Context, bytes: ByteArray, name: String): Uri? {
+    fun saveJpeg(ctx: Context, bytes: ByteArray, name: String, folder: String = ALBUM): Uri? {
         val r = ctx.contentResolver
-        val cv = contentValues(name).apply { put(MediaStore.Images.Media.IS_PENDING, 1) }
+        val cv = contentValues(name, folder).apply { put(MediaStore.Images.Media.IS_PENDING, 1) }
         val uri = r.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv) ?: return null
         return try {
             r.openOutputStream(uri)?.use { it.write(bytes) }
@@ -50,8 +51,8 @@ object Store {
         ctx.contentResolver.query(
             base,
             arrayOf(MediaStore.Images.Media._ID),
-            "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?",
-            arrayOf("$ALBUM%"),
+            "${MediaStore.Images.Media.RELATIVE_PATH} = ? OR ${MediaStore.Images.Media.RELATIVE_PATH} = ?",
+            arrayOf("$ALBUM/", ALBUM),
             "${MediaStore.Images.Media.DATE_ADDED} DESC, ${MediaStore.Images.Media._ID} DESC"
         )?.use { c ->
             val idx = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
@@ -64,6 +65,14 @@ object Store {
         runCatching { ctx.contentResolver.delete(uri, null, null) > 0 }.getOrDefault(false)
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("meta", Context.MODE_PRIVATE)
+
+    /** Remembers which untouched camera original a developed photo came from. */
+    fun linkOriginal(ctx: Context, developed: Uri, original: Uri) {
+        ctx.getSharedPreferences("orig", Context.MODE_PRIVATE).edit().putString(developed.toString(), original.toString()).apply()
+    }
+
+    fun originalOf(ctx: Context, developed: Uri): Uri? =
+        ctx.getSharedPreferences("orig", Context.MODE_PRIVATE).getString(developed.toString(), null)?.let { Uri.parse(it) }
 
     fun putMeta(ctx: Context, uri: Uri, roll: Float, mode: String) {
         prefs(ctx).edit().putString(uri.toString(), "$roll|$mode").apply()

@@ -88,6 +88,7 @@ fun EditorScreen(uri: Uri, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     val roll = remember(uri) { Store.roll(ctx, uri) }
     val mode = remember(uri) { Store.modeOf(ctx, uri) }
+    val origUri = remember(uri) { Store.originalOf(ctx, uri) }
     var src by remember { mutableStateOf<Mat?>(null) }
     var original by remember { mutableStateOf<Bitmap?>(null) }
     var shown by remember { mutableStateOf<Bitmap?>(null) }
@@ -105,6 +106,9 @@ fun EditorScreen(uri: Uri, onBack: () -> Unit) {
         } else {
             original = b
             src = withContext(Dispatchers.Default) { Editor.bitmapToRgb(b) }
+            if (origUri != null) {
+                withContext(Dispatchers.IO) { Store.loadBitmap(ctx, origUri, 1400) }?.let { original = it }
+            }
         }
     }
     LaunchedEffect(p, src) {
@@ -149,7 +153,8 @@ fun EditorScreen(uri: Uri, onBack: () -> Unit) {
                 CircularProgressIndicator(color = Amber)
             }
             Text(
-                if (showOriginal) "Original" else "Hold to compare",
+                if (showOriginal) (if (origUri != null) "Camera original (no Lumen look)" else "Original")
+                else if (origUri != null) "Hold to see the camera original" else "Hold to compare",
                 color = Color.White, fontSize = 11.sp,
                 modifier = Modifier.align(Alignment.TopCenter).padding(6.dp).background(Color(0x66000000)).padding(horizontal = 6.dp, vertical = 2.dp)
             )
@@ -237,10 +242,11 @@ fun EditorScreen(uri: Uri, onBack: () -> Unit) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
             title = { Text("Delete this photo?") },
-            text = { Text("It will be removed from your phone.") },
+            text = { Text(if (origUri != null) "This photo and its camera original will be removed from your phone." else "It will be removed from your phone.") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmDelete = false
+                    origUri?.let { Store.delete(ctx, it) }
                     if (Store.delete(ctx, uri)) onBack() else info = "Couldn't delete (Android may need your permission in Gallery)."
                 }) { Text("Delete", color = Color(0xFFFF6B6B)) }
             },

@@ -134,6 +134,17 @@ class CameraController(private val context: Context) {
     var steady by mutableStateOf(true)
     var showLevel by mutableStateOf(true)
     var autoStraighten by mutableStateOf(true)
+    var look by mutableStateOf(LookStyle.VIVID)
+    var keepOriginal by mutableStateOf(true)
+    private var shotScene = Scene.NORMAL
+
+    /** Lumen's development step runs everywhere except Pro (pure manual) and phone-maker modes. */
+    val lookActive: Boolean
+        get() = look != LookStyle.OFF && mode != Mode.PRO && mode.ext == null
+
+    fun cycleLook() {
+        look = LookStyle.entries[(look.ordinal + 1) % LookStyle.entries.size]
+    }
 
     // Smart engine state
     var scene by mutableStateOf(Scene.NORMAL)
@@ -552,24 +563,50 @@ class CameraController(private val context: Context) {
             }
         } else mode
         val tag = if (mode == Mode.SMART) "SMART_${effective.name}" else mode.name
+        shotScene = if (mode == Mode.SMART) scene else when (mode) {
+            Mode.NIGHT -> Scene.LOW_LIGHT
+            Mode.HDR -> Scene.HIGH_CONTRAST
+            else -> Scene.NORMAL
+        }
+        val how = (if (mode == Mode.SMART) "Smart → ${plan.label}" else mode.label) +
+            if (lookActive) " · ${look.label.removePrefix("Look: ")} look" else ""
         val uri = when {
             effective == Mode.HDR -> captureHdr(progress, straighten, tag)
             effective == Mode.NIGHT && mode == Mode.SMART ->
                 captureStack(if (planFrames > 0) planFrames else 6, true, straighten, tag, progress)
             effective.isStack -> captureStack(effective.frames, effective == Mode.NIGHT, straighten, tag, progress)
+            lookActive -> {
+                // Camera original goes to Originals; the developed photo is the one you see in Photos.
+                val orig = captureSingle("${tag}_ORIG", Store.ORIGINALS) ?: return null
+                val dev = withContext(Dispatchers.Default) {
+                    try {
+                        val plain = LumenLook.load(context, orig, straighten) ?: return@withContext null
+                        val out = LumenLook.apply(plain, shotScene, look.k)
+                        val bytes = Stacker.encodeJpeg(out, 96)
+                        out.release()
+                        Store.saveJpeg(context, bytes, Store.newName(tag))
+                    } catch (e: Throwable) {
+                        null
+                    }
+                }
+                if (dev == null) return Shot(orig, false, "$how (development failed; original kept)")
+                Editor.copyExif(context, orig, dev)
+                if (keepOriginal) Store.linkOriginal(context, dev, orig) else Store.delete(context, orig)
+                dev
+            }
             else -> {
                 val u = captureSingle(tag) ?: return null
                 if (fix) {
                     val ok = withContext(Dispatchers.Default) { Editor.straightenFile(context, u, roll) }
-                    return Shot(u, ok, effective.label)
+                    return Shot(u, ok, how)
                 }
                 u
             }
         } ?: return null
-        return Shot(uri, fix, if (mode == Mode.SMART) "Smart → ${plan.label}" else mode.label)
+        return Shot(uri, fix, how)
     }
 
-    private suspend fun captureSingle(tag: String): Uri? = suspendCancellableCoroutine { cont ->
+    private suspend fun captureSingle(tag: String, folder: String = Store.ALBUM): Uri? = suspendCancellableCoroutine { cont ->
         val ic = imageCapture
         if (ic == null) {
             cont.resume(null)
@@ -577,7 +614,7 @@ class CameraController(private val context: Context) {
             val opts = ImageCapture.OutputFileOptions.Builder(
                 context.contentResolver,
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                Store.contentValues(Store.newName(tag))
+                Store.contentValues(Store.newName(tag), folder)
             ).build()
             ic.takePicture(opts, mainExec, object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(r: ImageCapture.OutputFileResults) {
@@ -661,9 +698,18 @@ class CameraController(private val context: Context) {
         return save(out, tag)
     }
 
-    private suspend fun save(out: Mat, tag: String): Uri? = withContext(Dispatchers.IO) {
-        val bytes = Stacker.encodeJpeg(out, 97)
-        out.release()
-        Store.saveJpeg(context, bytes, Store.newName(tag))
+    private suspend fun save(out: Mat, tag: String): Uri? = withContext(Dispatchers.Default) {
+        if (!lookActive) {
+            val bytes = Stacker.encodeJpeg(out, 97)
+            out.release()
+            return@withContext Store.saveJpeg(context, bytes, Store.newName(tag))
+        }
+        val orig = if (keepOriginal) Store.saveJpeg(context, Stacker.encodeJpeg(out, 95), Store.newName("${tag}_ORIG"), Store.ORIGINALS) else null
+        val dev = LumenLook.apply(out, shotScene, look.k)
+        val bytes = Stacker.encodeJpeg(dev, 97)
+        dev.release()
+        val uri = Store.saveJpeg(context, bytes, Store.newName(tag))
+        if (uri != null && orig != null) Store.linkOriginal(context, uri, orig)
+        uri
     }
 }

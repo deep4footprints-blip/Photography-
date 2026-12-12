@@ -35,7 +35,8 @@ data class EditParams(
     val clarity: Float = 0f,
     val mono: Boolean = false,
     val straighten: Boolean = false,
-    val rotate: Float = 0f
+    val rotate: Float = 0f,
+    val blackPoint: Float = 0f
 )
 
 object Looks {
@@ -140,6 +141,23 @@ object Editor {
         false
     }
 
+    /** Copies the main camera EXIF (date, model, exposure…) from one photo to another. */
+    fun copyExif(ctx: Context, from: Uri, to: Uri) {
+        runCatching {
+            val r = ctx.contentResolver
+            val saved = r.openInputStream(from)?.use { s ->
+                val ex = ExifInterface(s)
+                keepTags.mapNotNull { t -> ex.getAttribute(t)?.let { t to it } }
+            } ?: return
+            r.openFileDescriptor(to, "rw")?.use { pfd ->
+                val ex = ExifInterface(pfd.fileDescriptor)
+                saved.forEach { (t, v) -> ex.setAttribute(t, v) }
+                ex.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                ex.saveAttributes()
+            }
+        }
+    }
+
     /** Rotates and scales up just enough that no empty corners show. */
     fun rotateCrop(m: Mat, angleDeg: Double): Mat {
         val w = m.cols().toDouble()
@@ -154,11 +172,12 @@ object Editor {
         return out
     }
 
-    private fun toneLut(p: EditParams): Mat {
+    fun toneLut(p: EditParams): Mat {
         val arr = ByteArray(256)
         val gamma = 2.0.pow(-p.exposure.toDouble())
         for (i in 0 until 256) {
             var x = i / 255.0
+            if (p.blackPoint > 0f) x = ((x - p.blackPoint) / (1 - p.blackPoint)).coerceIn(0.0, 1.0)
             x = x.pow(gamma)
             x += p.shadows * x * (1 - x) * (1 - x) * 1.6
             x += p.highlights * x * x * (1 - x) * 1.6

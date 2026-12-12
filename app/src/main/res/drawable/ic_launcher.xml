@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:fillColor="#000000" android:pathData="M0,0h108v108h-108z" />
+    <!-- mountain range -->
+    <path android:fillColor="#3A4A66" android:pathData="M8,84L36,46L50,62L66,36L100,84z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M66,36L58,48L63,46L67,50L71,45L75,48z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M36,46L30,54L35,52L39,55z" />
+    <!-- sun / aperture -->
+    <path android:fillColor="#FFB300" android:pathData="M78,26m-9,0a9,9 0,1 1,18 0a9,9 0,1 1,-18 0" />
+</vector>

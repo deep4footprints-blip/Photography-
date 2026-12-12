@@ -1,0 +1,492 @@
+package com.deep.photography
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureRequest
+import android.net.Uri
+import android.provider.MediaStore
+import android.util.Range
+import android.util.Size
+import android.view.Surface
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.core.ZoomState
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.extensions.ExtensionMode
+import androidx.camera.extensions.ExtensionsManager
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LiveData
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import org.opencv.core.Mat
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.math.roundToInt
+
+enum class Mode(val label: String, val blurb: String, val ext: Int?, val frames: Int) {
+    NIGHT("Night", "8 frames aligned + averaged: clean low light, blue hour, stars. Brace the phone.", null, 8),
+    HDR("HDR+", "3 exposures fused: detail in bright snow AND dark slopes, sunrise, sky + shade.", null, 3),
+    PHOTO("Photo", "Max-quality single shot.", null, 0),
+    SILK("Silk", "12 frames averaged: silky rivers and drifting clouds. Rest the phone on something.", null, 12),
+    PRO("Pro", "Manual ISO, shutter, focus and white balance.", null, 0),
+    PHONE_HDR("Phone HDR", "Your phone maker's own HDR engine.", ExtensionMode.HDR, 0),
+    PHONE_NIGHT("Phone Night", "Your phone maker's own night engine — often best for stars.", ExtensionMode.NIGHT, 0),
+    PORTRAIT("Portrait", "Your phone maker's background blur for people.", ExtensionMode.BOKEH, 0);
+
+    val isStack get() = frames > 0 && this != HDR
+}
+
+enum class WB(val label: String, val awb: Int) {
+    AUTO("Auto", CaptureRequest.CONTROL_AWB_MODE_AUTO),
+    DAYLIGHT("Sun", CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT),
+    CLOUDY("Cloud", CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT),
+    SHADE("Shade", CaptureRequest.CONTROL_AWB_MODE_SHADE),
+    TUNGSTEN("Bulb", CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT),
+    FLUORESCENT("Tube", CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT)
+}
+
+enum class Grid(val label: String) { OFF("Grid off"), THIRDS("Thirds"), PHI("Golden"), CROSS("Centre") }
+
+@SuppressLint("UnsafeOptInUsageError", "RestrictedApi")
+@androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
+class CameraController(private val context: Context) {
+
+    var mode by mutableStateOf(Mode.PHOTO)
+        private set
+    var extModes by mutableStateOf(emptySet<Mode>())
+        private set
+    var lensFacing by mutableIntStateOf(CameraSelector.LENS_FACING_BACK)
+        private set
+    var highRes by mutableStateOf(false)
+        private set
+    var flash by mutableIntStateOf(ImageCapture.FLASH_MODE_OFF)
+        private set
+    var hasFlash by mutableStateOf(false)
+        private set
+
+    var evIndex by mutableIntStateOf(0)
+        private set
+    var evMin by mutableIntStateOf(0)
+        private set
+    var evMax by mutableIntStateOf(0)
+        private set
+    var evStep by mutableFloatStateOf(0f)
+        private set
+
+    var zoom by mutableFloatStateOf(1f)
+        private set
+    var minZoom by mutableFloatStateOf(1f)
+        private set
+    var maxZoom by mutableFloatStateOf(1f)
+        private set
+    var captureMp by mutableStateOf("")
+        private set
+
+    var proSupported by mutableStateOf(false)
+        private set
+    var isoRange by mutableStateOf<Range<Int>?>(null)
+        private set
+    var shutterRange by mutableStateOf<Range<Long>?>(null)
+        private set
+    var minFocus by mutableFloatStateOf(0f)
+        private set
+    var iso by mutableStateOf<Int?>(null)
+    var shutterNs by mutableStateOf<Long?>(null)
+    var focusDist by mutableStateOf<Float?>(null)
+    var wb by mutableStateOf(WB.AUTO)
+    var infinityFocus by mutableStateOf(false)
+
+    var message by mutableStateOf<String?>(null)
+
+    // Shooting aids
+    var grid by mutableStateOf(Grid.THIRDS)
+    var timer by mutableIntStateOf(0)
+    var steady by mutableStateOf(true)
+    var showLevel by mutableStateOf(true)
+
+    private var pendingEvStops: Float? = null
+    private var pendingZoom: Float? = null
+
+    private var provider: ProcessCameraProvider? = null
+    private var extensions: ExtensionsManager? = null
+    private var camera: Camera? = null
+    private var imageCapture: ImageCapture? = null
+    private var owner: LifecycleOwner? = null
+    private var previewView: PreviewView? = null
+    private var zoomLive: LiveData<ZoomState>? = null
+    private val mainExec = ContextCompat.getMainExecutor(context)
+    private val io = Executors.newSingleThreadExecutor()
+
+    var targetRotation: Int = Surface.ROTATION_0
+        set(v) {
+            field = v
+            imageCapture?.targetRotation = v
+        }
+
+    suspend fun start(owner: LifecycleOwner, view: PreviewView) {
+        this.owner = owner
+        this.previewView = view
+        val p = provider ?: ProcessCameraProvider.getInstance(context).await().also { provider = it }
+        if (extensions == null) {
+            extensions = runCatching { ExtensionsManager.getInstanceAsync(context, p).await() }.getOrNull()
+        }
+        refreshExtensions()
+        bind()
+    }
+
+    fun stop() {
+        zoomLive?.let { lv -> owner?.let { lv.removeObservers(it) } }
+        provider?.unbindAll()
+        camera = null
+        imageCapture = null
+    }
+
+    private fun baseSelector() = CameraSelector.Builder().requireLensFacing(lensFacing).build()
+
+    private fun refreshExtensions() {
+        val ext = extensions ?: run { extModes = emptySet(); return }
+        val base = baseSelector()
+        extModes = Mode.entries.filter { m ->
+            m.ext != null && runCatching { ext.isExtensionAvailable(base, m.ext) }.getOrDefault(false)
+        }.toSet()
+    }
+
+    val availableModes: List<Mode>
+        get() = Mode.entries.filter { it.ext == null || it in extModes }
+
+    fun setMode(m: Mode) {
+        if (m == mode) return
+        mode = m
+        bind()
+    }
+
+    fun flipLens() {
+        lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) CameraSelector.LENS_FACING_FRONT
+        else CameraSelector.LENS_FACING_BACK
+        refreshExtensions()
+        if (mode.ext != null && mode !in extModes) mode = Mode.PHOTO
+        bind()
+    }
+
+    fun toggleHighRes() {
+        highRes = !highRes
+        bind()
+    }
+
+    fun cycleFlash() {
+        flash = when (flash) {
+            ImageCapture.FLASH_MODE_OFF -> ImageCapture.FLASH_MODE_AUTO
+            ImageCapture.FLASH_MODE_AUTO -> ImageCapture.FLASH_MODE_ON
+            else -> ImageCapture.FLASH_MODE_OFF
+        }
+        imageCapture?.flashMode = if (hasFlash) flash else ImageCapture.FLASH_MODE_OFF
+    }
+
+    fun setEv(i: Int) {
+        evIndex = i.coerceIn(evMin, evMax)
+        if (evStep > 0f) camera?.cameraControl?.setExposureCompensationIndex(evIndex)
+    }
+
+    fun setZoomRatio(r: Float) {
+        val z = r.coerceIn(minZoom, maxZoom)
+        camera?.cameraControl?.setZoomRatio(z)
+    }
+
+    fun applyRecipe(r: Recipe) {
+        var m = r.mode
+        if (m.ext != null && m !in extModes) m = r.fallback
+        mode = m
+        pendingEvStops = r.ev
+        pendingZoom = r.zoom
+        timer = r.timer
+        grid = r.grid
+        infinityFocus = r.infinityFocus
+        if (camera != null) bind()
+    }
+
+    fun bind() {
+        val p = provider ?: return
+        val o = owner ?: return
+        val pv = previewView ?: return
+        zoomLive?.removeObservers(o)
+        p.unbindAll()
+
+        val base = baseSelector()
+        val ext = mode.ext
+        val extMgr = extensions
+        val selector = if (ext != null && extMgr != null && mode in extModes) {
+            extMgr.getExtensionEnabledCameraSelector(base, ext)
+        } else base
+
+        val ratio = AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+        val preview = Preview.Builder()
+            .setResolutionSelector(ResolutionSelector.Builder().setAspectRatioStrategy(ratio).build())
+            .build()
+        preview.setSurfaceProvider(pv.surfaceProvider)
+
+        val burst = mode.frames > 0
+        val capSel = ResolutionSelector.Builder().setAspectRatioStrategy(ratio).apply {
+            if (burst) {
+                // Stacks merge at ~12 MP: binned 12 MP frames are cleaner per pixel and keep memory sane.
+                setResolutionStrategy(
+                    ResolutionStrategy(Size(4000, 3000), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
+                )
+            } else {
+                setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+            }
+            if (highRes && ext == null && !burst) {
+                setAllowedResolutionMode(ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE)
+            }
+        }.build()
+
+        val ic = ImageCapture.Builder()
+            .setCaptureMode(if (burst) ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY else ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+            .setJpegQuality(if (burst) 98 else 100)
+            .setResolutionSelector(capSel)
+            .setTargetRotation(targetRotation)
+            .build()
+
+        val cam = try {
+            p.bindToLifecycle(o, selector, preview, ic)
+        } catch (e: Exception) {
+            if (mode == Mode.PHOTO && !highRes) {
+                message = "Camera failed to start: ${e.message}"
+                return
+            }
+            message = "${mode.label}${if (highRes) " + MAX MP" else ""} isn't supported on this camera — back to Photo."
+            mode = Mode.PHOTO
+            highRes = false
+            bind()
+            return
+        }
+        camera = cam
+        imageCapture = ic
+        afterBind(cam, o, ic)
+    }
+
+    private fun afterBind(cam: Camera, o: LifecycleOwner, ic: ImageCapture) {
+        hasFlash = cam.cameraInfo.hasFlashUnit()
+        ic.flashMode = if (hasFlash && mode.frames == 0) flash else ImageCapture.FLASH_MODE_OFF
+
+        val zl = cam.cameraInfo.zoomState
+        zoomLive = zl
+        zl.observe(o) { z ->
+            zoom = z.zoomRatio
+            minZoom = z.minZoomRatio
+            maxZoom = z.maxZoomRatio
+        }
+        pendingZoom?.let { want ->
+            val z = zl.value
+            val clamped = if (z != null) want.coerceIn(z.minZoomRatio, z.maxZoomRatio) else want
+            runCatching { cam.cameraControl.setZoomRatio(clamped) }
+            pendingZoom = null
+        }
+
+        val es = cam.cameraInfo.exposureState
+        if (es.isExposureCompensationSupported) {
+            evMin = es.exposureCompensationRange.lower
+            evMax = es.exposureCompensationRange.upper
+            evStep = es.exposureCompensationStep.toFloat()
+        } else {
+            evMin = 0; evMax = 0; evStep = 0f
+        }
+        pendingEvStops?.let { s ->
+            evIndex = if (evStep > 0f) (s / evStep).roundToInt() else 0
+            pendingEvStops = null
+        }
+        evIndex = evIndex.coerceIn(evMin, evMax)
+        if (evStep > 0f) cam.cameraControl.setExposureCompensationIndex(evIndex)
+
+        captureMp = ic.resolutionInfo?.resolution?.let { Store.megapixels(it.width, it.height) } ?: ""
+
+        try {
+            val info = Camera2CameraInfo.from(cam.cameraInfo)
+            val caps = info.getCameraCharacteristic(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+            proSupported = caps?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true
+            isoRange = info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            shutterRange = info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            minFocus = info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+        } catch (e: Exception) {
+            proSupported = false
+        }
+        applyManual()
+    }
+
+    /** Pushes manual (Camera2) settings: Pro mode values, or infinity focus for night skies. */
+    fun applyManual() {
+        val cam = camera ?: return
+        if (mode.ext != null) return
+        try {
+            val c2 = Camera2CameraControl.from(cam.cameraControl)
+            val b = CaptureRequestOptions.Builder()
+            var any = false
+            if (mode == Mode.PRO && proSupported) {
+                val i = iso
+                val s = shutterNs
+                if (i != null || s != null) {
+                    b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                    b.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, i ?: 100)
+                    b.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, s ?: 10_000_000L)
+                    any = true
+                }
+                focusDist?.let {
+                    b.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    b.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, it)
+                    any = true
+                }
+                if (wb != WB.AUTO) {
+                    b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, wb.awb)
+                    any = true
+                }
+            } else if (mode == Mode.NIGHT && infinityFocus && minFocus > 0f) {
+                b.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                b.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
+                any = true
+            }
+            if (any) c2.setCaptureRequestOptions(b.build()) else c2.clearCaptureRequestOptions()
+        } catch (e: Exception) {
+            message = "Manual control not available: ${e.message}"
+        }
+    }
+
+    fun focusAt(x: Float, y: Float, lock: Boolean) {
+        val pv = previewView ?: return
+        val cam = camera ?: return
+        val pt = pv.meteringPointFactory.createPoint(x, y)
+        val manualFocus = (mode == Mode.PRO && focusDist != null) || (mode == Mode.NIGHT && infinityFocus)
+        val flags = if (manualFocus) FocusMeteringAction.FLAG_AE
+        else FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE or FocusMeteringAction.FLAG_AWB
+        val b = FocusMeteringAction.Builder(pt, flags)
+        if (lock) b.disableAutoCancel() else b.setAutoCancelDuration(5, TimeUnit.SECONDS)
+        runCatching { cam.cameraControl.startFocusAndMetering(b.build()) }
+    }
+
+    // ---------------------------------------------------------------- capture
+
+    suspend fun capture(progress: (String) -> Unit): Uri? = when {
+        mode == Mode.HDR -> captureHdr(progress)
+        mode.isStack -> captureStack(progress)
+        else -> captureSingle()
+    }
+
+    private suspend fun captureSingle(): Uri? = suspendCancellableCoroutine { cont ->
+        val ic = imageCapture
+        if (ic == null) {
+            cont.resume(null)
+        } else {
+            val opts = ImageCapture.OutputFileOptions.Builder(
+                context.contentResolver,
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                Store.contentValues(Store.newName(mode.name))
+            ).build()
+            ic.takePicture(opts, mainExec, object : ImageCapture.OnImageSavedCallback {
+                override fun onImageSaved(r: ImageCapture.OutputFileResults) {
+                    cont.resume(r.savedUri)
+                }
+
+                override fun onError(e: ImageCaptureException) {
+                    message = "Capture failed: ${e.message}"
+                    cont.resume(null)
+                }
+            })
+        }
+    }
+
+    private suspend fun captureFrame(): Frame = suspendCancellableCoroutine { cont ->
+        val ic = imageCapture
+        if (ic == null) {
+            cont.resumeWithException(IllegalStateException("Camera not ready"))
+        } else {
+            ic.takePicture(io, object : ImageCapture.OnImageCapturedCallback() {
+                override fun onCaptureSuccess(image: ImageProxy) {
+                    try {
+                        val buf = image.planes[0].buffer
+                        val bytes = ByteArray(buf.remaining())
+                        buf.get(bytes)
+                        cont.resume(Frame(bytes, image.imageInfo.rotationDegrees))
+                    } catch (e: Exception) {
+                        cont.resumeWithException(e)
+                    } finally {
+                        image.close()
+                    }
+                }
+
+                override fun onError(e: ImageCaptureException) {
+                    cont.resumeWithException(e)
+                }
+            })
+        }
+    }
+
+    private suspend fun captureStack(progress: (String) -> Unit): Uri? {
+        val n = mode.frames
+        val frames = ArrayList<Frame>(n)
+        for (i in 1..n) {
+            progress("Capturing $i/$n — hold still")
+            frames += captureFrame()
+        }
+        progress("Merging $n frames…")
+        val night = mode == Mode.NIGHT
+        val out = withContext(Dispatchers.Default) {
+            val m = Stacker.stack(frames, align = true, maxEdge = 4000)
+            frames.clear()
+            if (night) Stacker.sharpen(m, 0.35) else m
+        }
+        return save(out, mode.name)
+    }
+
+    private suspend fun captureHdr(progress: (String) -> Unit): Uri? {
+        val cam = camera ?: return null
+        val frames = ArrayList<Frame>(3)
+        if (evStep > 0f && evMax > evMin) {
+            val stops = listOf(0f, -2f, 2f)
+            for ((i, s) in stops.withIndex()) {
+                val idx = (evIndex + (s / evStep).roundToInt()).coerceIn(evMin, evMax)
+                progress("Bracket ${i + 1}/3 — hold still")
+                runCatching { cam.cameraControl.setExposureCompensationIndex(idx).await() }
+                delay(if (i == 0) 150 else 550)
+                frames += captureFrame()
+            }
+            runCatching { cam.cameraControl.setExposureCompensationIndex(evIndex) }
+        } else {
+            progress("Capturing…")
+            frames += captureFrame()
+        }
+        progress("Fusing exposures…")
+        val out = withContext(Dispatchers.Default) {
+            if (frames.size >= 2) Stacker.fuseHdr(frames, 3600)
+            else Stacker.clarity(Stacker.decode(frames[0], 4000), 0.5, bgr = true)
+        }
+        return save(out, "HDR")
+    }
+
+    private suspend fun save(out: Mat, tag: String): Uri? = withContext(Dispatchers.IO) {
+        val bytes = Stacker.encodeJpeg(out, 97)
+        out.release()
+        Store.saveJpeg(context, bytes, Store.newName(tag))
+    }
+}

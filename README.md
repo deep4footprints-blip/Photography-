@@ -1,1 +1,34 @@
-# Photography-
+# Lumen: a camera app for better photos, every time
+
+**Download:** [Lumen.apk](https://github.com/deep4footprints-blip/Photography-/releases/download/latest/Lumen.apk) (rebuilt on every push to `main`)
+
+Most bad phone photos fail on light, framing, shake and exposure, not megapixels. Lumen attacks those four, then adds computational stacking where the phone's single shot is weakest.
+
+## Capture modes
+| Mode | What it does | Use for |
+|---|---|---|
+| **Photo** | Highest-resolution, max-quality single shot; **MAX MP** unlocks the sensor's full-res mode (50/108/200 MP) where supported | Everyday, daylight |
+| **HDR+** | 3 bracketed exposures (−2 / 0 / +2 EV), aligned and fused (Mertens) | Snow + shade, sunrise, bright sky |
+| **Night** | 8 frames aligned and averaged; optional ∞ focus | Blue hour, town lights, stars |
+| **Silk** | 12 frames averaged | Silky rivers and clouds |
+| **Pro** | Manual ISO, shutter (up to 8 s), focus (incl. ∞), white balance | Full control |
+| **Phone HDR / Phone Night / Portrait** | Your phone maker's own engines (shown only if your phone exposes them) | Often the strongest option on flagships |
+
+## Shooting aids
+- Live **level** that turns green when the horizon is straight (works in portrait and landscape)
+- **Grids**: thirds, golden ratio, centre
+- Live **histogram** with clipping warnings, plus **coaching hints** ("High contrast: tap for HDR+", "Bright snow: EV +0.7")
+- **Steady shot**: waits for the phone to be still before firing; 2/5/10 s **timer**; **volume-button shutter**
+- Tap to focus and meter, long-press for AE/AF lock, pinch or lens chips to zoom, EV slider
+- **Post-shot review**: flags tilt, blown highlights, crushed shadows and soft focus
+
+## Light planner (offline)
+Golden hour, blue hour, sunrise and sunset with compass bearings; current sun height and direction; moon phase for star nights; a 24 h light strip. Works for GPS or preset spots (Shimla, Narkanda, Sarahan, Sangla, Rakchham, Chitkul, Kalpa, Roghi).
+
+## Guide
+10 one-tap **shot recipes** that configure the camera for you (snow, alpenglow, stars, blue hour, rivers, people, temples, vistas, car), a Shimla–Kinnaur spot guide, 10 rules, and cold-weather field tips.
+
+## Editor (non-destructive)
+Auto fix, 8 looks (Himalayan Clear, Golden, Alpenglow, Snow Bright, Blue Hour, Moody, Mono…), exposure, contrast, highlights, shadows, warmth, tint, saturation, clarity/dehaze, **one-tap Straighten** using the tilt recorded at capture, and rotate. Saves a new copy; the original is never touched.
+
+Photos are saved to `Pictures/Lumen`.

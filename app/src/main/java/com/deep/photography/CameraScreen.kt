@@ -47,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -99,6 +100,8 @@ fun CameraScreen(
     var locked by remember { mutableStateOf(false) }
     var review by remember { mutableStateOf<Review?>(null) }
     var flashBlack by remember { mutableStateOf(false) }
+    var faces by remember { mutableStateOf<List<FaceBox>>(emptyList()) }
+    val prevGray = remember { arrayOfNulls<ByteArray>(1) }
 
     LaunchedEffect(Unit) { cc.start(owner, previewView) }
 
@@ -123,16 +126,45 @@ fun CameraScreen(
         }
     }
 
-    // Live exposure analysis of what the viewfinder shows (works in every mode, incl. phone-maker modes).
+    // Live scene analysis of what the lens sees, twice a second. Feeds the histogram, hints and the Smart engine.
     LaunchedEffect(Unit) {
+        var tick = 0
+        var lastFaceMeter = 0L
         while (isActive) {
             delay(500)
             if (busy != null) continue
             val bmp: Bitmap = runCatching { previewView.bitmap }.getOrNull() ?: continue
-            val small = Bitmap.createScaledBitmap(bmp, 96, 128, true)
-            if (small !== bmp) bmp.recycle()
-            live = withContext(Dispatchers.Default) { Coach.live(small) }
-            small.recycle()
+            val vw = previewView.width.toFloat()
+            val vh = previewView.height.toFloat()
+            val nominal = (motion.roll - motion.deviation).roundToInt()
+            val smart = cc.mode == Mode.SMART
+            val findFaces = smart && tick % 2 == 0
+            tick++
+            val result = withContext(Dispatchers.Default) {
+                val small = Bitmap.createScaledBitmap(bmp, 96, 128, true)
+                val f = if (findFaces) Smart.faces(bmp, nominal) else null
+                val l = Coach.live(small)
+                val (stats, gray) = Smart.analyze(small, prevGray[0], nominal, f ?: faces)
+                prevGray[0] = gray
+                if (small !== bmp) small.recycle()
+                bmp.recycle()
+                Triple(l, stats, f)
+            }
+            live = result.first
+            result.third?.let { faces = it }
+            if (smart) {
+                val stats = result.second
+                val d = Smart.decide(stats, cc.sceneEv(), cc.sunAltitude(), motion.shake)
+                cc.onSmart(d, stats)
+                val face = faces.maxByOrNull { it.r }
+                val now = System.currentTimeMillis()
+                if (face != null && now - lastFaceMeter > 2500 && vw > 0f) {
+                    lastFaceMeter = now
+                    cc.faceMeter(face.x * vw, face.y * vh)
+                }
+            } else if (faces.isNotEmpty()) {
+                faces = emptyList()
+            }
         }
     }
 
@@ -145,8 +177,9 @@ fun CameraScreen(
                     delay(1000)
                 }
                 countdown = 0
-                val stack = cc.mode.frames > 0
-                if (cc.steady || stack) {
+                val stack = cc.multiFrame
+                val dim = cc.mode == Mode.SMART && (cc.sceneEv() ?: 10f) < 7f
+                if (cc.steady || stack || dim) {
                     busy = "Hold still…"
                     motion.waitSteady(if (stack) 2500 else 1500)
                 }
@@ -154,12 +187,13 @@ fun CameraScreen(
                 busy = if (stack) "Capturing…" else null
                 sound.play(MediaActionSound.SHUTTER_CLICK)
                 flashBlack = true
-                val uri = cc.capture { msg -> busy = msg }
+                val shot = cc.capture(roll) { msg -> busy = msg }
                 busy = null
-                if (uri != null) {
-                    Store.putMeta(ctx, uri, roll, cc.mode.name)
-                    onShot(uri)
-                    review = Coach.review(ctx, uri, roll, cc.mode)
+                if (shot != null) {
+                    val left = if (shot.straightened) 0f else roll
+                    Store.putMeta(ctx, shot.uri, left, cc.mode.name)
+                    onShot(shot.uri)
+                    review = Coach.review(ctx, shot.uri, left, cc.mode, shot.how, shot.straightened, roll)
                 }
             } catch (e: Exception) {
                 cc.message = "Capture failed: ${e.message}"
@@ -198,7 +232,8 @@ fun CameraScreen(
             }
             Pill("Level", cc.showLevel) { cc.showLevel = !cc.showLevel }
             Pill("Steady", cc.steady) { cc.steady = !cc.steady }
-            Pill("MAX MP", cc.highRes, enabled = cc.mode == Mode.PHOTO || cc.mode == Mode.PRO) { cc.toggleHighRes() }
+            Pill("Auto-level", cc.autoStraighten) { cc.autoStraighten = !cc.autoStraighten }
+            Pill("MAX MP", cc.highRes, enabled = cc.mode == Mode.PHOTO || cc.mode == Mode.PRO || cc.mode == Mode.SMART) { cc.toggleHighRes() }
             if (cc.mode == Mode.NIGHT && cc.minFocus > 0f) {
                 Pill("∞ Focus", cc.infinityFocus) {
                     cc.infinityFocus = !cc.infinityFocus
@@ -244,6 +279,13 @@ fun CameraScreen(
                     }
                 }
                 focusPoint?.let { drawCircle(if (locked) Good else Amber, 64f, it, style = Stroke(3f)) }
+                faces.forEach { f ->
+                    val r = (f.r * w).coerceAtLeast(30f)
+                    drawRoundRect(
+                        Good, Offset(f.x * w - r, f.y * h - r * 1.15f), Size(2 * r, 2.3f * r),
+                        CornerRadius(18f, 18f), style = Stroke(3f)
+                    )
+                }
             }
 
             // gestures: tap = focus + meter, long-press = lock, pinch = zoom
@@ -291,6 +333,21 @@ fun CameraScreen(
 
             // top-centre: messages
             Column(Modifier.align(Alignment.TopCenter).padding(top = 40.dp, start = 24.dp, end = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                if (cc.mode == Mode.SMART) {
+                    val ev = cc.smartEv + cc.evIndex * cc.evStep
+                    val evTxt = if (kotlin.math.abs(ev) > 0.05f) String.format(Locale.US, " · EV %+.1f", ev) else ""
+                    Column(
+                        Modifier.padding(bottom = 6.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xCC000000))
+                            .clickable { cc.smartFrozen = !cc.smartFrozen }.padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            "${if (cc.smartFrozen) "🔒" else "◎"} SMART · ${cc.scene.icon} ${cc.scene.label}$evTxt · ${cc.plan.label}",
+                            color = if (cc.plan == Plan.SINGLE) Color.White else Amber, fontSize = 12.sp, fontWeight = FontWeight.Bold
+                        )
+                        if (cc.smartWhy.isNotEmpty()) Text(cc.smartWhy, color = Muted, fontSize = 11.sp, textAlign = TextAlign.Center)
+                    }
+                }
                 if (!Nav.cleanLensShown) {
                     Text(
                         "🧽 Wipe your lens first. Smudges cause most hazy, flary phone photos.  (tap to hide)",
@@ -329,7 +386,7 @@ fun CameraScreen(
                     }
                 } else if (busy == null) {
                     val l = live
-                    val hint = if (l != null) Coach.hint(l, cc.mode, cc.extModes) else null
+                    val hint = if (l != null) Coach.hint(l, cc, motion.shake) else null
                     if (hint != null) {
                         Text(
                             hint.text, color = Color.Black, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
@@ -388,7 +445,7 @@ fun CameraScreen(
                 }
                 Box(
                     Modifier.size(78.dp).border(4.dp, Color.White, CircleShape).padding(8.dp).clip(CircleShape)
-                        .background(if (busy != null) Muted else if (cc.mode.frames > 0) Amber else Color.White)
+                        .background(if (busy != null) Muted else if (cc.multiFrame) Amber else Color.White)
                         .clickable { shoot() }
                 )
                 Pill("⟲ Flip") { cc.flipLens() }

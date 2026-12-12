@@ -2,7 +2,10 @@ package com.deep.photography
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.CaptureRequest
 import android.net.Uri
 import android.provider.MediaStore
@@ -11,6 +14,7 @@ import android.util.Size
 import android.view.Surface
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
@@ -45,9 +49,11 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.log2
 import kotlin.math.roundToInt
 
 enum class Mode(val label: String, val blurb: String, val ext: Int?, val frames: Int) {
+    SMART("Smart", "Reads the scene and sets exposure, white balance and Photo / HDR+ / Night for you.", null, 0),
     NIGHT("Night", "8 frames aligned + averaged: clean low light, blue hour, stars. Brace the phone.", null, 8),
     HDR("HDR+", "3 exposures fused: detail in bright snow AND dark slopes, sunrise, sky + shade.", null, 3),
     PHOTO("Photo", "Max-quality single shot.", null, 0),
@@ -75,7 +81,7 @@ enum class Grid(val label: String) { OFF("Grid off"), THIRDS("Thirds"), PHI("Gol
 @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
 class CameraController(private val context: Context) {
 
-    var mode by mutableStateOf(Mode.PHOTO)
+    var mode by mutableStateOf(Mode.SMART)
         private set
     var extModes by mutableStateOf(emptySet<Mode>())
         private set
@@ -127,6 +133,33 @@ class CameraController(private val context: Context) {
     var timer by mutableIntStateOf(0)
     var steady by mutableStateOf(true)
     var showLevel by mutableStateOf(true)
+    var autoStraighten by mutableStateOf(true)
+
+    // Smart engine state
+    var scene by mutableStateOf(Scene.NORMAL)
+        private set
+    var plan by mutableStateOf(Plan.SINGLE)
+        private set
+    var planFrames by mutableIntStateOf(0)
+        private set
+    var smartEv by mutableFloatStateOf(0f)
+        private set
+    var smartWhy by mutableStateOf("")
+        private set
+    var smartFrozen by mutableStateOf(false)
+    private var smartAwbDaylight = false
+    private var candidate: Decision? = null
+    private var candidateTicks = 0
+    private var appliedIndex = Int.MIN_VALUE
+    private var userFocusUntil = 0L
+
+    // Live sensor metadata (written on the camera thread)
+    @Volatile private var resIso = 0
+    @Volatile private var resExposureNs = 0L
+    @Volatile private var resAperture = 1.8f
+
+    private var lat: Double? = null
+    private var lng: Double? = null
 
     private var pendingEvStops: Float? = null
     private var pendingZoom: Float? = null
@@ -155,7 +188,91 @@ class CameraController(private val context: Context) {
             extensions = runCatching { ExtensionsManager.getInstanceAsync(context, p).await() }.getOrNull()
         }
         refreshExtensions()
+        refreshLocation()
         bind()
+    }
+
+    @SuppressLint("MissingPermission")
+    fun refreshLocation() {
+        try {
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager
+            val last = listOf(
+                android.location.LocationManager.GPS_PROVIDER,
+                android.location.LocationManager.NETWORK_PROVIDER,
+                android.location.LocationManager.PASSIVE_PROVIDER
+            ).mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }.maxByOrNull { it.time }
+            if (last != null) {
+                lat = last.latitude
+                lng = last.longitude
+            }
+        } catch (e: Exception) {
+        }
+    }
+
+    /** Real scene brightness (EV100) from the sensor's ISO, shutter and aperture, corrected for any EV bias. */
+    fun sceneEv(): Float? {
+        val iso = resIso
+        val t = resExposureNs
+        if (iso <= 0 || t <= 0L) return null
+        val n = resAperture.toDouble()
+        val ev = log2(n * n / (t / 1e9)) - log2(iso / 100.0)
+        val bias = if (appliedIndex == Int.MIN_VALUE || evStep <= 0f) 0f else appliedIndex * evStep
+        return (ev + bias).toFloat()
+    }
+
+    fun sunAltitude(): Double? {
+        val la = lat ?: return null
+        val lo = lng ?: return null
+        return SunCalc.position(System.currentTimeMillis(), la, lo).altitude
+    }
+
+    /** Called ~2x a second with a fresh decision. Applies it with hysteresis + a highlight-protection loop. */
+    fun onSmart(d: Decision, stats: SceneStats) {
+        if (mode != Mode.SMART || smartFrozen) return
+        if (candidate?.scene == d.scene && candidate?.plan == d.plan) candidateTicks++ else {
+            candidate = d
+            candidateTicks = 1
+        }
+        val switching = d.scene != scene || d.plan != plan
+        if (switching && candidateTicks < 2) return
+        scene = d.scene
+        plan = d.plan
+        planFrames = d.frames
+        smartWhy = d.why
+        val base = d.baseEv
+        val cur = smartEv
+        val next = when {
+            plan != Plan.SINGLE -> base
+            stats.clipHigh > 0.04f -> maxOf(cur - 0.33f, base - 1.34f, -2f)
+            stats.clipHigh < 0.005f && cur < base -> minOf(cur + 0.33f, base)
+            cur > base -> base
+            else -> cur
+        }
+        if (kotlin.math.abs(next - smartEv) > 0.01f) {
+            smartEv = next
+            applyEv()
+        }
+        if (smartAwbDaylight != d.awbDaylight) {
+            smartAwbDaylight = d.awbDaylight
+            applyManual()
+        }
+    }
+
+    fun faceMeter(x: Float, y: Float) {
+        if (System.currentTimeMillis() < userFocusUntil) return
+        focusAt(x, y, lock = false, user = false)
+    }
+
+    private fun resetSmart() {
+        scene = Scene.NORMAL
+        plan = Plan.SINGLE
+        planFrames = 0
+        smartEv = 0f
+        smartWhy = ""
+        smartAwbDaylight = false
+        smartFrozen = false
+        candidate = null
+        candidateTicks = 0
     }
 
     fun stop() {
@@ -181,6 +298,7 @@ class CameraController(private val context: Context) {
     fun selectMode(m: Mode) {
         if (m == mode) return
         mode = m
+        resetSmart()
         bind()
     }
 
@@ -208,7 +326,19 @@ class CameraController(private val context: Context) {
 
     fun setEv(i: Int) {
         evIndex = i.coerceIn(evMin, evMax)
-        if (evStep > 0f) camera?.cameraControl?.setExposureCompensationIndex(evIndex)
+        applyEv()
+    }
+
+    /** Applied EV = your slider (+ Smart's bias in Smart mode). */
+    private fun applyEv() {
+        val cam = camera ?: return
+        if (evStep <= 0f) return
+        val stops = evIndex * evStep + if (mode == Mode.SMART) smartEv else 0f
+        val idx = (stops / evStep).roundToInt().coerceIn(evMin, evMax)
+        if (idx != appliedIndex) {
+            appliedIndex = idx
+            runCatching { cam.cameraControl.setExposureCompensationIndex(idx) }
+        }
     }
 
     fun setZoomRatio(r: Float) {
@@ -243,9 +373,21 @@ class CameraController(private val context: Context) {
         } else base
 
         val ratio = AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
-        val preview = Preview.Builder()
+        val previewBuilder = Preview.Builder()
             .setResolutionSelector(ResolutionSelector.Builder().setAspectRatioStrategy(ratio).build())
-            .build()
+        if (ext == null) {
+            // Read the sensor's live ISO / shutter / aperture: Smart uses them to measure true scene brightness.
+            Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                    result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { resIso = it }
+                    result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { resExposureNs = it }
+                    result.get(CaptureResult.LENS_APERTURE)?.let { if (it > 0f) resAperture = it }
+                }
+            })
+        }
+        resIso = 0
+        resExposureNs = 0L
+        val preview = previewBuilder.build()
         preview.setSurfaceProvider(pv.surfaceProvider)
 
         val burst = mode.frames > 0
@@ -319,7 +461,8 @@ class CameraController(private val context: Context) {
             pendingEvStops = null
         }
         evIndex = evIndex.coerceIn(evMin, evMax)
-        if (evStep > 0f) cam.cameraControl.setExposureCompensationIndex(evIndex)
+        appliedIndex = Int.MIN_VALUE
+        applyEv()
 
         captureMp = ic.resolutionInfo?.resolution?.let { Store.megapixels(it.width, it.height) } ?: ""
 
@@ -362,6 +505,9 @@ class CameraController(private val context: Context) {
                     b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, wb.awb)
                     any = true
                 }
+            } else if (mode == Mode.SMART && smartAwbDaylight) {
+                b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT)
+                any = true
             } else if (mode == Mode.NIGHT && infinityFocus && minFocus > 0f) {
                 b.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                 b.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
@@ -373,9 +519,10 @@ class CameraController(private val context: Context) {
         }
     }
 
-    fun focusAt(x: Float, y: Float, lock: Boolean) {
+    fun focusAt(x: Float, y: Float, lock: Boolean, user: Boolean = true) {
         val pv = previewView ?: return
         val cam = camera ?: return
+        if (user) userFocusUntil = if (lock) Long.MAX_VALUE else System.currentTimeMillis() + 8000
         val pt = pv.meteringPointFactory.createPoint(x, y)
         val manualFocus = (mode == Mode.PRO && focusDist != null) || (mode == Mode.NIGHT && infinityFocus)
         val flags = if (manualFocus) FocusMeteringAction.FLAG_AE
@@ -387,13 +534,42 @@ class CameraController(private val context: Context) {
 
     // ---------------------------------------------------------------- capture
 
-    suspend fun capture(progress: (String) -> Unit): Uri? = when {
-        mode == Mode.HDR -> captureHdr(progress)
-        mode.isStack -> captureStack(progress)
-        else -> captureSingle()
+    /** Result of one press of the shutter. */
+    class Shot(val uri: Uri, val straightened: Boolean, val how: String)
+
+    /** True when the coming shot will merge several frames (so the phone must stay still). */
+    val multiFrame: Boolean
+        get() = mode.frames > 0 || (mode == Mode.SMART && plan != Plan.SINGLE)
+
+    suspend fun capture(roll: Float, progress: (String) -> Unit): Shot? {
+        val fix = autoStraighten && kotlin.math.abs(roll) in 0.4f..8f
+        val straighten = if (fix) roll else 0f
+        val effective = if (mode == Mode.SMART) {
+            when (plan) {
+                Plan.HDR -> Mode.HDR
+                Plan.NIGHT -> Mode.NIGHT
+                Plan.SINGLE -> Mode.PHOTO
+            }
+        } else mode
+        val tag = if (mode == Mode.SMART) "SMART_${effective.name}" else mode.name
+        val uri = when {
+            effective == Mode.HDR -> captureHdr(progress, straighten, tag)
+            effective == Mode.NIGHT && mode == Mode.SMART ->
+                captureStack(if (planFrames > 0) planFrames else 6, true, straighten, tag, progress)
+            effective.isStack -> captureStack(effective.frames, effective == Mode.NIGHT, straighten, tag, progress)
+            else -> {
+                val u = captureSingle(tag) ?: return null
+                if (fix) {
+                    val ok = withContext(Dispatchers.Default) { Editor.straightenFile(context, u, roll) }
+                    return Shot(u, ok, effective.label)
+                }
+                u
+            }
+        } ?: return null
+        return Shot(uri, fix, if (mode == Mode.SMART) "Smart → ${plan.label}" else mode.label)
     }
 
-    private suspend fun captureSingle(): Uri? = suspendCancellableCoroutine { cont ->
+    private suspend fun captureSingle(tag: String): Uri? = suspendCancellableCoroutine { cont ->
         val ic = imageCapture
         if (ic == null) {
             cont.resume(null)
@@ -401,7 +577,7 @@ class CameraController(private val context: Context) {
             val opts = ImageCapture.OutputFileOptions.Builder(
                 context.contentResolver,
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                Store.contentValues(Store.newName(mode.name))
+                Store.contentValues(Store.newName(tag))
             ).build()
             ic.takePicture(opts, mainExec, object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(r: ImageCapture.OutputFileResults) {
@@ -442,46 +618,47 @@ class CameraController(private val context: Context) {
         }
     }
 
-    private suspend fun captureStack(progress: (String) -> Unit): Uri? {
-        val n = mode.frames
+    private suspend fun captureStack(n: Int, night: Boolean, straighten: Float, tag: String, progress: (String) -> Unit): Uri? {
         val frames = ArrayList<Frame>(n)
         for (i in 1..n) {
             progress("Capturing $i/$n — hold still")
             frames += captureFrame()
         }
         progress("Merging $n frames…")
-        val night = mode == Mode.NIGHT
         val out = withContext(Dispatchers.Default) {
             val m = Stacker.stack(frames, align = true, maxEdge = 4000)
             frames.clear()
-            if (night) Stacker.sharpen(m, 0.35) else m
+            val sharp = if (night) Stacker.sharpen(m, 0.35) else m
+            if (straighten != 0f) Editor.rotateCrop(sharp, -straighten.toDouble()) else sharp
         }
-        return save(out, mode.name)
+        return save(out, tag)
     }
 
-    private suspend fun captureHdr(progress: (String) -> Unit): Uri? {
+    private suspend fun captureHdr(progress: (String) -> Unit, straighten: Float, tag: String): Uri? {
         val cam = camera ?: return null
         val frames = ArrayList<Frame>(3)
+        val center = if (appliedIndex == Int.MIN_VALUE) evIndex else appliedIndex
         if (evStep > 0f && evMax > evMin) {
             val stops = listOf(0f, -2f, 2f)
             for ((i, s) in stops.withIndex()) {
-                val idx = (evIndex + (s / evStep).roundToInt()).coerceIn(evMin, evMax)
+                val idx = (center + (s / evStep).roundToInt()).coerceIn(evMin, evMax)
                 progress("Bracket ${i + 1}/3 — hold still")
                 runCatching { cam.cameraControl.setExposureCompensationIndex(idx).await() }
                 delay(if (i == 0) 150 else 550)
                 frames += captureFrame()
             }
-            runCatching { cam.cameraControl.setExposureCompensationIndex(evIndex) }
+            runCatching { cam.cameraControl.setExposureCompensationIndex(center) }
         } else {
             progress("Capturing…")
             frames += captureFrame()
         }
         progress("Fusing exposures…")
         val out = withContext(Dispatchers.Default) {
-            if (frames.size >= 2) Stacker.fuseHdr(frames, 3600)
+            val m = if (frames.size >= 2) Stacker.fuseHdr(frames, 3600)
             else Stacker.clarity(Stacker.decode(frames[0], 4000), 0.5, bgr = true)
+            if (straighten != 0f) Editor.rotateCrop(m, -straighten.toDouble()) else m
         }
-        return save(out, "HDR")
+        return save(out, tag)
     }
 
     private suspend fun save(out: Mat, tag: String): Uri? = withContext(Dispatchers.IO) {

@@ -52,7 +52,20 @@ object Coach {
         )
     }
 
-    fun hint(l: Live, mode: Mode, ext: Set<Mode>): Hint? {
+    fun hint(l: Live, cc: CameraController, shake: Float): Hint? {
+        val mode = cc.mode
+        val ext = cc.extModes
+        if (mode == Mode.SMART) {
+            // Smart already handles exposure and mode; only say what it can't fix for you.
+            return when {
+                cc.plan != Plan.SINGLE && shake > 0.25f -> Hint("Brace the phone: ${cc.plan.label} needs stillness", null)
+                cc.zoom > 1.6f && !cc.highRes && Device.zoomIsCrop ->
+                    Hint("Zoom is a crop on this phone; turn on MAX MP (top bar) for more detail", null)
+                (cc.sceneEv() ?: 10f) < 3f && cc.flash == androidx.camera.core.ImageCapture.FLASH_MODE_OFF && Mode.PHONE_NIGHT in ext ->
+                    Hint("Very dark: Phone Night may beat Smart here", Mode.PHONE_NIGHT)
+                else -> null
+            }
+        }
         val nightModes = setOf(Mode.NIGHT, Mode.PHONE_NIGHT, Mode.SILK, Mode.PRO)
         val hdrModes = setOf(Mode.HDR, Mode.PHONE_HDR)
         return when {
@@ -71,7 +84,10 @@ object Coach {
         }
     }
 
-    suspend fun review(ctx: Context, uri: Uri, roll: Float, mode: Mode): Review? = withContext(Dispatchers.Default) {
+    suspend fun review(
+        ctx: Context, uri: Uri, roll: Float, mode: Mode,
+        how: String = "", straightened: Boolean = false, origRoll: Float = 0f
+    ): Review? = withContext(Dispatchers.Default) {
         val bmp = Store.loadBitmap(ctx, uri, 1600) ?: return@withContext null
         val rgba = Mat()
         Utils.bitmapToMat(bmp, rgba)
@@ -117,12 +133,15 @@ object Coach {
         val sharp = if (vars.isEmpty()) 999.0 else vars[((vars.size - 1) * 0.9).toInt()]
 
         val tips = ArrayList<String>()
+        if (how.isNotEmpty()) tips += how
+        if (straightened) tips += String.format(Locale.US, "Horizon auto-levelled (was %.1f° off)", abs(origRoll))
         if (abs(roll) > 1.5f) tips += String.format(Locale.US, "Horizon tilted %.1f° — open it and tap Straighten", abs(roll))
         if (clipHigh > 0.05f) tips += "Highlights blown (${Store.pct(clipHigh)}) — lower EV or use HDR+"
         if (clipLow > 0.10f) tips += "Shadows crushed (${Store.pct(clipLow)}) — HDR+ or raise EV"
         if (sharp < 40.0) tips += if (mode.frames > 0) "May be soft — rest the phone on something solid"
         else "May be soft — hold still, turn on Steady or use the 2s timer"
-        val good = tips.isEmpty()
+        val problems = tips.count { it.startsWith("Horizon tilted") || it.startsWith("Highlights") || it.startsWith("Shadows") || it.startsWith("May be") }
+        val good = problems == 0
         if (good) tips += "Sharp, level and well exposed ✓"
         Review(uri, tips, good)
     }

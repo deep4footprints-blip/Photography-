@@ -68,8 +68,15 @@ fun App(shutter: MutableSharedFlow<Unit>) {
     var hasCam by remember {
         mutableStateOf(ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
     }
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { hasCam = it }
-    LaunchedEffect(Unit) { if (!hasCam) launcher.launch(Manifest.permission.CAMERA) }
+    val perms = arrayOf(Manifest.permission.CAMERA, Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
+        hasCam = ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (res[Manifest.permission.ACCESS_FINE_LOCATION] == true || res[Manifest.permission.ACCESS_COARSE_LOCATION] == true) cc.refreshLocation()
+    }
+    LaunchedEffect(Unit) {
+        val locOk = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!hasCam || !locOk) launcher.launch(perms)
+    }
     var lastShot by remember { mutableStateOf<Uri?>(null) }
     LaunchedEffect(Unit) { lastShot = withContext(Dispatchers.IO) { runCatching { Store.list(ctx).firstOrNull() }.getOrNull() } }
 
@@ -90,7 +97,7 @@ fun App(shutter: MutableSharedFlow<Unit>) {
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text("Lumen needs the camera to take photos.", color = Color.White, fontSize = 16.sp)
-                            Pill("Allow camera", true) { launcher.launch(Manifest.permission.CAMERA) }
+                            Pill("Allow camera", true) { launcher.launch(perms) }
                         }
                     }
                 Screen.LIGHT -> Shell { LightScreen(Nav.lightSpot) }

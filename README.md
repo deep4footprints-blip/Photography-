@@ -4,6 +4,17 @@
 
 Most bad phone photos fail on light, framing, shake and exposure, not megapixels. Lumen attacks those four, then adds computational stacking where the phone's single shot is weakest.
 
+## Smart (default)
+Twice a second, Smart reads the viewfinder (brightness, clipping, snow, sky vs subject, warmth, motion, faces) plus the sensor's real ISO and shutter speed, then:
+- sets **EV**: +0.7 on snow, lowered step by step when highlights clip, lifted for dark faces
+- sets **white balance**: daylight in golden hour so the warm glow survives (uses your location and the sun's height)
+- picks **how to shoot**: single max-quality / HDR+ for high contrast or backlight / Night stack (6–8 frames) in low light, or a single shot if something is moving
+- **focuses and meters on faces**, and **auto-levels** tilted shots after capture
+
+The badge shows what it decided and why; tap it to lock the decision.
+
+Tuned for the **OnePlus Nord CE4** (50MP LYT-600 + OIS, 2x is a crop, 8MP ultra-wide); see Guide → Nord CE4 tips.
+
 ## Capture modes
 | Mode | What it does | Use for |
 |---|---|---|

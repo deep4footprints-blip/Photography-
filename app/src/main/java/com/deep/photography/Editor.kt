@@ -1,6 +1,12 @@
 package com.deep.photography
 
+import android.content.Context
 import android.graphics.Bitmap
+import android.net.Uri
+import androidx.exifinterface.media.ExifInterface
+import org.opencv.core.MatOfByte
+import org.opencv.imgcodecs.Imgcodecs
+import java.io.ByteArrayInputStream
 import org.opencv.android.Utils
 import org.opencv.core.Core
 import org.opencv.core.CvType
@@ -96,6 +102,42 @@ object Editor {
         }
         if (p.clarity > 0.01f) m = Stacker.clarity(m, p.clarity.toDouble(), bgr = false)
         return m
+    }
+
+    private val keepTags = listOf(
+        ExifInterface.TAG_DATETIME, ExifInterface.TAG_DATETIME_ORIGINAL, ExifInterface.TAG_DATETIME_DIGITIZED,
+        ExifInterface.TAG_MAKE, ExifInterface.TAG_MODEL, ExifInterface.TAG_F_NUMBER, ExifInterface.TAG_EXPOSURE_TIME,
+        ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, ExifInterface.TAG_FOCAL_LENGTH, ExifInterface.TAG_WHITE_BALANCE,
+        ExifInterface.TAG_FLASH, ExifInterface.TAG_EXPOSURE_BIAS_VALUE
+    )
+
+    /**
+     * Levels a just-taken JPEG in place (full resolution): rotates by the tilt measured at capture and
+     * crops the corners. Keeps the main EXIF data.
+     */
+    fun straightenFile(ctx: Context, uri: Uri, roll: Float): Boolean = try {
+        val r = ctx.contentResolver
+        val bytes = r.openInputStream(uri)?.use { it.readBytes() } ?: throw IllegalStateException("unreadable")
+        val oldExif = ExifInterface(ByteArrayInputStream(bytes))
+        val saved = keepTags.mapNotNull { t -> oldExif.getAttribute(t)?.let { t to it } }
+        val decoded = Imgcodecs.imdecode(MatOfByte(*bytes), Imgcodecs.IMREAD_COLOR or Imgcodecs.IMREAD_IGNORE_ORIENTATION)
+        if (decoded.empty()) throw IllegalStateException("decode failed")
+        val upright = Stacker.rotate(decoded, oldExif.rotationDegrees)
+        val level = rotateCrop(upright, -roll.toDouble())
+        val out = Stacker.encodeJpeg(level, 96)
+        level.release()
+        r.openOutputStream(uri, "wt")?.use { it.write(out) } ?: throw IllegalStateException("unwritable")
+        runCatching {
+            r.openFileDescriptor(uri, "rw")?.use { pfd ->
+                val ex = ExifInterface(pfd.fileDescriptor)
+                saved.forEach { (t, v) -> ex.setAttribute(t, v) }
+                ex.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                ex.saveAttributes()
+            }
+        }
+        true
+    } catch (e: Throwable) {
+        false
     }
 
     /** Rotates and scales up just enough that no empty corners show. */

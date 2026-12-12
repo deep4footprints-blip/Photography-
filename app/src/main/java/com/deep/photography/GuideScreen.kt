@@ -26,6 +26,28 @@ fun GuideScreen(onApply: (Recipe) -> Unit, onLight: (Spot) -> Unit) {
         item {
             Text("Shoot better", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 14.dp))
             Text("Recipes set up the camera for you. Tap one, then shoot.", color = Muted, fontSize = 13.sp)
+            SectionTitle("How Smart works")
+            Card {
+                Text(
+                    "Twice a second Smart reads the viewfinder (brightness, clipped highlights and shadows, snow, sky vs subject, colour warmth, motion, faces) " +
+                        "plus the sensor's real ISO and shutter speed. Then it sets EV, white balance and how to shoot:",
+                    color = Color(0xFFDDDDDD), fontSize = 13.sp
+                )
+                listOf(
+                    "❄ Snow → +0.7 EV so snow stays white",
+                    "◐ High contrast / 🌄 backlit → HDR+ (3 exposures fused)",
+                    "🌙 Low light / ✦ very dark → Night stack (6–8 frames), unless something is moving",
+                    "☺ Faces → focuses and meters on the face, lifts exposure if the face is dark",
+                    "🌅 Golden hour → daylight white balance so the warm glow isn't 'corrected' away",
+                    "Highlights clipping → lowers EV step by step until they're back",
+                    "Tilted shot → auto-levelled after capture (Auto-level)"
+                ).forEach { Text("• $it", color = Color(0xFFDDDDDD), fontSize = 13.sp, modifier = Modifier.padding(vertical = 2.dp)) }
+                Text("Tap the SMART badge to lock its current choice. Your EV slider still adds on top.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+            }
+            SectionTitle(if (Device.isNordCe4) "Your OnePlus Nord CE4" else "OnePlus Nord CE4 tips")
+            Card {
+                Device.nordCe4Tips.forEach { Text("• $it", color = Color(0xFFDDDDDD), fontSize = 13.sp, modifier = Modifier.padding(vertical = 3.dp)) }
+            }
             SectionTitle("Shot recipes")
         }
         items(Content.recipes) { r -> RecipeCard(r, onApply) }

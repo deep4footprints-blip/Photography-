@@ -335,7 +335,7 @@ fun CameraScreen(
                             hint.text, color = Color.Black, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.align(Alignment.CenterHorizontally).clip(RoundedCornerShape(50))
                                 .background(Color(0xE6FFFFFF))
-                                .clickable { hint.mode?.let { cc.setMode(it) } }
+                                .clickable { hint.mode?.let { cc.selectMode(it) } }
                                 .padding(horizontal = 14.dp, vertical = 7.dp)
                         )
                     }
@@ -365,7 +365,7 @@ fun CameraScreen(
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
                 ZoomRow(cc)
                 LazyRow(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                    items(cc.availableModes) { m -> Pill(m.label, m == cc.mode) { cc.setMode(m) } }
+                    items(cc.availableModes) { m -> Pill(m.label, m == cc.mode) { cc.selectMode(m) } }
                 }
                 Text(
                     cc.mode.blurb + if (cc.captureMp.isNotEmpty()) "  ·  ${cc.captureMp}" else "",

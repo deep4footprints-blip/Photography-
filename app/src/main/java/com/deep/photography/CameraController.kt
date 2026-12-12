@@ -178,7 +178,7 @@ class CameraController(private val context: Context) {
     val availableModes: List<Mode>
         get() = Mode.entries.filter { it.ext == null || it in extModes }
 
-    fun setMode(m: Mode) {
+    fun selectMode(m: Mode) {
         if (m == mode) return
         mode = m
         bind()

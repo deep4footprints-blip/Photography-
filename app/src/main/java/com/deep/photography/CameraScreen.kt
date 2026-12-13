@@ -107,6 +107,7 @@ fun CameraScreen(
 
     DisposableEffect(Unit) {
         motion.start()
+        cc.shakeProbe = { motion.shake }
         val listener = object : OrientationEventListener(ctx) {
             override fun onOrientationChanged(o: Int) {
                 if (o == ORIENTATION_UNKNOWN) return
@@ -172,7 +173,8 @@ fun CameraScreen(
         if (busy != null || countdown > 0) return@shoot
         scope.launch {
             try {
-                for (s in cc.timer downTo 1) {
+                val startDelay = if (cc.mode == Mode.STARS) maxOf(cc.timer, 3) else cc.timer
+                for (s in startDelay downTo 1) {
                     countdown = s
                     delay(1000)
                 }
@@ -181,7 +183,7 @@ fun CameraScreen(
                 val dim = cc.mode == Mode.SMART && (cc.sceneEv() ?: 10f) < 7f
                 if (cc.steady || stack || dim) {
                     busy = "Hold still…"
-                    motion.waitSteady(if (stack) 2500 else 1500)
+                    motion.waitSteady(if (cc.mode == Mode.STARS) 4000 else if (stack) 2500 else 1500)
                 }
                 val roll = motion.deviation
                 busy = if (stack) "Capturing…" else null
@@ -430,7 +432,11 @@ fun CameraScreen(
                     cc.mode.blurb + if (cc.captureMp.isNotEmpty()) "  ·  ${cc.captureMp}" else "",
                     color = Muted, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 10.dp)
                 )
-                if (cc.mode == Mode.PRO) ProPanel(cc) else EvRow(cc)
+                when (cc.mode) {
+                    Mode.PRO -> ProPanel(cc)
+                    Mode.STARS -> StarsPanel(cc)
+                    else -> EvRow(cc)
+                }
             }
             Row(
                 Modifier.fillMaxWidth().padding(vertical = 8.dp),
@@ -568,6 +574,44 @@ private fun ProPanel(cc: CameraController) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun StarsPanel(cc: CameraController) {
+    val plan = cc.astroPlan()
+    Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Length", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(58.dp))
+            listOf(15 to "15 s", 30 to "30 s", 45 to "45 s").forEach { (sec, label) ->
+                Pill(label, cc.astroSeconds == sec) { cc.astroSeconds = sec }
+            }
+        }
+        Text(
+            if (plan.manual) "${shutterLabel(plan.expNs)} × ${plan.frames} frames · ISO ${plan.iso} · stacked + denoised"
+            else "This phone won't give apps long manual exposures, so Lumen will stack ${plan.frames} auto frames (fewer stars).",
+            color = Amber, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp)
+        )
+        Text(cc.skyStatus(), color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp))
+        if (cc.minFocus > 0f) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Focus", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(58.dp))
+                Text("∞", color = Muted, fontSize = 12.sp)
+                Slider(
+                    value = cc.astroFocus,
+                    onValueChange = { cc.astroFocus = it; cc.applyManual() },
+                    valueRange = 0f..minOf(0.6f, cc.minFocus),
+                    colors = SliderDefaults.colors(thumbColor = Amber, activeTrackColor = Amber),
+                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+                )
+                Pill("Reset") { cc.astroFocus = 0f; cc.applyManual() }
+            }
+            Text("If stars look like soft blobs, nudge focus slightly right and shoot again.", color = Muted, fontSize = 11.sp)
+        }
+        Text(
+            "Rest the phone on a rock, wall or bag, point at the sky, press the shutter, then hands off. A 3 s timer starts automatically.",
+            color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 2.dp)
+        )
     }
 }
 

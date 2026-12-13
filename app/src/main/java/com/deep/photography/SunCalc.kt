@@ -81,6 +81,30 @@ object SunCalc {
         return Times(fromJulian(jNoon) ?: ms, rise, set)
     }
 
+    /** Moon altitude in degrees above the horizon (negative = below). */
+    fun moonAltitude(ms: Long, lat: Double, lng: Double): Double {
+        val d = toDays(ms)
+        val l0 = RAD * (218.316 + 13.176396 * d)
+        val m = RAD * (134.963 + 13.064993 * d)
+        val f = RAD * (93.272 + 13.229350 * d)
+        val l = l0 + RAD * 6.289 * sin(m)
+        val b = RAD * 5.128 * sin(f)
+        val h = siderealTime(d, RAD * -lng) - rightAscension(l, b)
+        return altitude(h, RAD * lat, declination(l, b)) / RAD
+    }
+
+    /** Next time (within 24 h) the moon crosses the horizon, and whether it then rises. */
+    fun nextMoonCross(ms: Long, lat: Double, lng: Double): Pair<Long, Boolean>? {
+        var prev = moonAltitude(ms, lat, lng)
+        for (i in 1..144) {
+            val t = ms + i * 600_000L
+            val a = moonAltitude(t, lat, lng)
+            if ((prev > 0) != (a > 0)) return t to (a > 0)
+            prev = a
+        }
+        return null
+    }
+
     /** 0 = new moon, 0.5 = full moon. */
     fun moonPhase(ms: Long): Double {
         val p = ((toJulian(ms) - 2451550.1) / 29.530588853) % 1.0

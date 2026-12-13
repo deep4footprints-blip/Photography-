@@ -68,15 +68,17 @@ object Content {
             mode = Mode.HDR, ev = -0.3f
         ),
         Recipe(
-            "Stars & night sky", "Chitkul and Kalpa have dark skies; best on nights with little moon",
+            "Stars & night sky", "Chitkul and Kalpa have dark skies; best when the moon is down",
             listOf(
-                "Rest the phone on a rock, wall or bag. The 5 s timer stops your tap from shaking it.",
-                "Check the Light tab: the sky is darkest when less than about 30% of the moon is lit, or after it sets.",
-                "Walk away from village lights and give your eyes 15 minutes to adjust.",
-                "Frame a ridge, rooftop or tree against the stars for scale.",
-                "Try both Phone Night and Night, then keep the better one. Night uses infinity focus."
+                "Stars mode takes 15–45 s of long exposures, removes sensor noise and saves 4 looks: Natural, Clear sky, Dramatic, Cinematic.",
+                "Rest the phone on a rock, wall or bag; it must not move. A 3 s timer starts on its own, and any shaky frames are dropped.",
+                "The panel shows whether the sky is fully dark and when the moon sets or rises.",
+                "Walk away from village lights and street lamps; even one bulb in the frame washes out the sky.",
+                "Frame a ridge, rooftop or tree in the bottom third for scale. It turns into a silhouette in Dramatic and Cinematic.",
+                "Shoot sideways (landscape) for the widescreen Cinematic crop.",
+                "If stars look soft, nudge the focus slider slightly and shoot again."
             ),
-            mode = Mode.PHONE_NIGHT, fallback = Mode.NIGHT, timer = 5, infinityFocus = true
+            mode = Mode.STARS, fallback = Mode.NIGHT, timer = 3
         ),
         Recipe(
             "Blue-hour town lights", "Shimla's Ridge and hillside lights, 20–35 min after sunset",

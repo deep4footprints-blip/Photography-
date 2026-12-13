@@ -41,6 +41,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LiveData
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -54,7 +57,8 @@ import kotlin.math.roundToInt
 
 enum class Mode(val label: String, val blurb: String, val ext: Int?, val frames: Int) {
     SMART("Smart", "Reads the scene and sets exposure, white balance and Photo / HDR+ / Night for you.", null, 0),
-    NIGHT("Night", "8 frames aligned + averaged: clean low light, blue hour, stars. Brace the phone.", null, 8),
+    NIGHT("Night", "8 frames aligned + averaged: clean low light, blue hour, town lights. Brace the phone.", null, 8),
+    STARS("Stars", "Long-exposure star stacking. Rest the phone on a rock or bag; takes 15–45 s; saves 4 looks from natural to cinematic.", null, 1),
     HDR("HDR+", "3 exposures fused: detail in bright snow AND dark slopes, sunrise, sky + shade.", null, 3),
     PHOTO("Photo", "Max-quality single shot.", null, 0),
     SILK("Silk", "12 frames averaged: silky rivers and drifting clouds. Rest the phone on something.", null, 12),
@@ -140,7 +144,7 @@ class CameraController(private val context: Context) {
 
     /** Lumen's development step runs everywhere except Pro (pure manual) and phone-maker modes. */
     val lookActive: Boolean
-        get() = look != LookStyle.OFF && mode != Mode.PRO && mode.ext == null
+        get() = look != LookStyle.OFF && mode != Mode.PRO && mode != Mode.STARS && mode.ext == null
 
     fun cycleLook() {
         look = LookStyle.entries[(look.ordinal + 1) % LookStyle.entries.size]
@@ -170,6 +174,57 @@ class CameraController(private val context: Context) {
     @Volatile private var resAperture = 1.8f
 
     private var lat: Double? = null
+
+    // Stars mode
+    var astroSeconds by mutableIntStateOf(30)
+    var astroFocus by mutableFloatStateOf(0f)
+    private var astroCapturing = false
+    private var nrModes: IntArray? = null
+    private var hotModes: IntArray? = null
+    var shakeProbe: () -> Float = { 0f }
+
+    class AstroPlan(val expNs: Long, val iso: Int, val frames: Int, val manual: Boolean)
+
+    fun astroPlan(): AstroPlan {
+        val r = shutterRange
+        if (!proSupported || r == null) return AstroPlan(0L, 0, (astroSeconds * 2 / 3).coerceIn(12, 40), false)
+        val exp = minOf(r.upper, 4_000_000_000L)
+        val wantIso = when {
+            exp >= 1_000_000_000L -> 1600
+            exp >= 500_000_000L -> 3200
+            else -> 6400
+        }
+        val ir = isoRange
+        val iso = if (ir != null) wantIso.coerceIn(ir.lower, ir.upper) else wantIso
+        val frames = kotlin.math.ceil(astroSeconds * 1e9 / exp).toInt().coerceIn(6, 40)
+        return AstroPlan(exp, iso, frames, true)
+    }
+
+    /** Darkness + moon summary for the user's last known location. */
+    fun skyStatus(): String {
+        val la = lat ?: return "Allow location to see sky darkness and the moon."
+        val lo = lng ?: return ""
+        val now = System.currentTimeMillis()
+        val sun = SunCalc.position(now, la, lo).altitude
+        val dark = when {
+            sun > -6 -> "Sky still bright (twilight)"
+            sun > -18 -> "Late twilight: darker soon"
+            else -> "Sky fully dark ✓"
+        }
+        val moonUp = SunCalc.moonAltitude(now, la, lo) > 0
+        val lit = (SunCalc.moonLit(SunCalc.moonPhase(now)) * 100).roundToInt()
+        val next = SunCalc.nextMoonCross(now, la, lo)
+        val fmt = java.time.format.DateTimeFormatter.ofPattern("h:mm a", java.util.Locale.US)
+        val nextTxt = next?.let {
+            java.time.Instant.ofEpochMilli(it.first).atZone(java.time.ZoneId.systemDefault()).format(fmt)
+        }
+        val moon = if (moonUp) {
+            "Moon up, $lit% lit" + (if (lit > 50) " (fewer stars)" else "") + (nextTxt?.let { ", sets $it" } ?: "")
+        } else {
+            "Moon down ✓" + (nextTxt?.let { ", rises $it" } ?: "")
+        }
+        return "$dark · $moon"
+    }
     private var lng: Double? = null
 
     private var pendingEvStops: Float? = null
@@ -484,6 +539,8 @@ class CameraController(private val context: Context) {
             isoRange = info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
             shutterRange = info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
             minFocus = info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+            nrModes = info.getCameraCharacteristic(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+            hotModes = info.getCameraCharacteristic(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES)
         } catch (e: Exception) {
             proSupported = false
         }
@@ -498,7 +555,40 @@ class CameraController(private val context: Context) {
             val c2 = Camera2CameraControl.from(cam.cameraControl)
             val b = CaptureRequestOptions.Builder()
             var any = false
-            if (mode == Mode.PRO && proSupported) {
+            if (mode == Mode.STARS) {
+                // Fixed focus, raw-ish frames (we stack and denoise ourselves), long manual exposure
+                if (minFocus > 0f) {
+                    b.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    b.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, astroFocus)
+                }
+                nrModes?.let { modes ->
+                    val nr = when {
+                        CaptureRequest.NOISE_REDUCTION_MODE_OFF in modes -> CaptureRequest.NOISE_REDUCTION_MODE_OFF
+                        CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL in modes -> CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+                        else -> null
+                    }
+                    if (nr != null) b.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, nr)
+                }
+                hotModes?.let { modes ->
+                    if (CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY in modes) {
+                        b.setCaptureRequestOption(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
+                    }
+                }
+                b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT)
+                val r = shutterRange
+                if (proSupported && r != null) {
+                    val plan = astroPlan()
+                    // While framing: short-ish exposure at high ISO so you can see bright stars in the preview
+                    val exp = if (astroCapturing) plan.expNs else minOf(r.upper, 250_000_000L)
+                    val ir = isoRange
+                    val iso = if (astroCapturing) plan.iso else (if (ir != null) 6400.coerceIn(ir.lower, ir.upper) else 3200)
+                    b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                    b.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
+                    b.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                    b.setCaptureRequestOption(CaptureRequest.SENSOR_FRAME_DURATION, exp)
+                }
+                any = true
+            } else if (mode == Mode.PRO && proSupported) {
                 val i = iso
                 val s = shutterNs
                 if (i != null || s != null) {
@@ -535,7 +625,7 @@ class CameraController(private val context: Context) {
         val cam = camera ?: return
         if (user) userFocusUntil = if (lock) Long.MAX_VALUE else System.currentTimeMillis() + 8000
         val pt = pv.meteringPointFactory.createPoint(x, y)
-        val manualFocus = (mode == Mode.PRO && focusDist != null) || (mode == Mode.NIGHT && infinityFocus)
+        val manualFocus = (mode == Mode.PRO && focusDist != null) || (mode == Mode.NIGHT && infinityFocus) || mode == Mode.STARS
         val flags = if (manualFocus) FocusMeteringAction.FLAG_AE
         else FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE or FocusMeteringAction.FLAG_AWB
         val b = FocusMeteringAction.Builder(pt, flags)
@@ -553,6 +643,7 @@ class CameraController(private val context: Context) {
         get() = mode.frames > 0 || (mode == Mode.SMART && plan != Plan.SINGLE)
 
     suspend fun capture(roll: Float, progress: (String) -> Unit): Shot? {
+        if (mode == Mode.STARS) return captureStars(progress)
         val fix = autoStraighten && kotlin.math.abs(roll) in 0.4f..8f
         val straighten = if (fix) roll else 0f
         val effective = if (mode == Mode.SMART) {
@@ -669,6 +760,63 @@ class CameraController(private val context: Context) {
             if (straighten != 0f) Editor.rotateCrop(sharp, -straighten.toDouble()) else sharp
         }
         return save(out, tag)
+    }
+
+    private suspend fun captureStars(progress: (String) -> Unit): Shot? {
+        val plan = astroPlan()
+        val stack = AstroStack(3200)
+        var dropped = 0
+        astroCapturing = true
+        applyManual()
+        try {
+            if (plan.manual) delay(plan.expNs / 1_000_000L * 2 + 400)
+            val perFrame = maxOf(plan.expNs, 250_000_000L) + 300_000_000L
+            for (i in 1..plan.frames) {
+                val left = ((plan.frames - i + 1) * perFrame / 1e9).roundToInt()
+                progress("✦ Star frame $i/${plan.frames} · ~${left}s left\nDon't touch the phone")
+                var shakeMax = 0f
+                val f = coroutineScope {
+                    val watch = launch {
+                        while (isActive) {
+                            shakeMax = maxOf(shakeMax, shakeProbe())
+                            delay(40)
+                        }
+                    }
+                    try {
+                        captureFrame()
+                    } finally {
+                        watch.cancel()
+                    }
+                }
+                if (shakeMax > 0.12f && stack.count > 0) {
+                    dropped++
+                    continue
+                }
+                withContext(Dispatchers.Default) { stack.add(f) }
+            }
+        } finally {
+            astroCapturing = false
+            applyManual()
+        }
+        if (stack.count == 0) return null
+        val used = stack.count
+        progress("Developing 4 star looks…")
+        val uris = withContext(Dispatchers.Default) {
+            val s = stack.result()
+            stack.release()
+            val list = AstroStyle.entries.mapNotNull { st ->
+                val o = Astro.develop(s, st)
+                val bytes = Stacker.encodeJpeg(o, 95)
+                o.release()
+                Store.saveJpeg(context, bytes, Store.newName("STARS_${st.ordinal + 1}_${st.name}"))
+            }
+            s.release()
+            list
+        }
+        val hero = uris.getOrNull(AstroStyle.DRAMATIC.ordinal) ?: uris.firstOrNull() ?: return null
+        val how = "Stars · $used frames" + (if (dropped > 0) " ($dropped shaky frames dropped)" else "") +
+            " · 4 looks saved: Natural, Clear sky, Dramatic, Cinematic"
+        return Shot(hero, false, how)
     }
 
     private suspend fun captureHdr(progress: (String) -> Unit, straighten: Float, tag: String): Uri? {

@@ -18,6 +18,15 @@ A sensor JPEG handed to third-party apps is flat. Every photo (all modes except 
 
 Tuned for the **OnePlus Nord CE4** (50MP LYT-600 + OIS, 2x is a crop, 8MP ultra-wide); see Guide → Nord CE4 tips.
 
+## Stars mode (night sky)
+Phone resting on a rock or bag → Lumen locks focus at infinity and takes 15–45 s of long manual exposures (up to 4 s each, ISO 1600–6400, phone noise reduction off). It rejects shaky frames, removes hot pixels, and averages the frames while dropping the brightest sample at each pixel (planes and satellites vanish). Then it develops **4 versions** that get more dramatic:
+1. **Natural**: what your eye saw, cleaner
+2. **Clear sky**: darker sky, brighter stars
+3. **Dramatic**: deep blue sky, star glow, silhouetted ridges
+4. **Cinematic**: teal/orange film grade, vignette, 2.39:1 widescreen crop (landscape shots)
+
+The panel shows the exposure plan, whether the sky is fully dark, and when the moon sets or rises.
+
 ## Capture modes
 | Mode | What it does | Use for |
 |---|---|---|

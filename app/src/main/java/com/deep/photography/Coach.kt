@@ -58,6 +58,7 @@ object Coach {
         if (mode == Mode.SMART) {
             // Smart already handles exposure and mode; only say what it can't fix for you.
             return when {
+                cc.scene == Scene.DARK && shake < 0.1f -> Hint("Night sky? Tap for Stars (phone resting on something)", Mode.STARS)
                 cc.plan != Plan.SINGLE && shake > 0.25f -> Hint("Brace the phone: ${cc.plan.label} needs stillness", null)
                 cc.zoom > 1.6f && !cc.highRes && Device.zoomIsCrop ->
                     Hint("Zoom is a crop on this phone; turn on MAX MP (top bar) for more detail", null)

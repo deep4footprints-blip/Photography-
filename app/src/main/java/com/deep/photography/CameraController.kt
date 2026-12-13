@@ -866,7 +866,7 @@ class CameraController(private val context: Context) {
      */
     suspend fun developImported(uris: List<Uri>, progress: (String) -> Unit): Shot? {
         if (uris.isEmpty()) return null
-        val stack = AstroStack(4096, alignStars = uris.size > 1)
+        val stack = AstroStack(3600, alignStars = uris.size > 1)
         for ((i, u) in uris.withIndex()) {
             progress("Reading photo ${i + 1} of ${uris.size}…")
             withContext(Dispatchers.Default) {
@@ -882,7 +882,7 @@ class CameraController(private val context: Context) {
         if (stack.count == 0) return null
         val n = stack.count
         val hero = developStars(stack, "STARS_PRO", progress) ?: return null
-        return Shot(hero, false, "Developed $n Pro-mode photo${if (n > 1) "s (stars aligned + stacked)" else ""} · 4 looks saved")
+        return Shot(hero, false, "Developed $n Pro-mode photo${if (n > 1) "s (sky aligned on stars, mountains kept sharp)" else ""} · 4 looks saved")
     }
 
     private suspend fun captureHdr(progress: (String) -> Unit, straighten: Float, tag: String): Uri? {

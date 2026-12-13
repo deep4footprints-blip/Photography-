@@ -27,7 +27,7 @@ enum class AstroStyle(
     val crop: Boolean,     // 2.39:1 widescreen crop for landscape shots
     val split: Boolean     // teal-shadow / warm-highlight grade
 ) {
-    NATURAL("1 Natural", 0.7, 0.22, 1.3, 0.0, 0.0, 0.08f, 1.05, doubleArrayOf(1.0, 1.0, 1.0), 0.0, false, false),
+    NATURAL("1 Natural", 0.7, 0.22, 1.3, 0.0, 0.0, 0.08f, 1.0, doubleArrayOf(1.04, 1.0, 0.97), 0.0, false, false),
     CLEAR("2 Clear sky", 0.9, 0.17, 1.7, 0.15, 0.12, 0.15f, 1.15, doubleArrayOf(1.06, 1.0, 0.95), 0.12, false, false),
     DRAMATIC("3 Dramatic", 1.0, 0.12, 2.2, 0.3, 0.3, 0.28f, 1.3, doubleArrayOf(1.14, 1.0, 0.88), 0.3, false, false),
     CINEMATIC("4 Cinematic", 1.1, 0.10, 2.5, 0.5, 0.3, 0.35f, 1.25, doubleArrayOf(1.0, 1.0, 1.0), 0.5, true, true)
@@ -41,6 +41,13 @@ enum class AstroStyle(
 class AstroStack(private val maxEdge: Int, private val alignStars: Boolean = false) {
     private var refSky: Mat? = null
     private var window: Mat? = null
+    // Two-zone accumulators (alignStars): A = aligned on stars, B = as shot (sharp land)
+    private var sumA: Mat? = null
+    private var sumB: Mat? = null
+    private var gA: Mat? = null
+    private var gA2: Mat? = null
+    private var gB: Mat? = null
+    private var gB2: Mat? = null
     private var sum: Mat? = null
     private var max: Mat? = null
     var count = 0
@@ -48,14 +55,13 @@ class AstroStack(private val maxEdge: Int, private val alignStars: Boolean = fal
 
     fun add(f: Frame) {
         var m = Stacker.decode(f, maxEdge)
-        val s = sum
+        val s = if (alignStars) sumB else sum
         if (s != null && m.size() != s.size()) {
             val r = Mat()
             Imgproc.resize(m, r, s.size(), 0.0, 0.0, Imgproc.INTER_AREA)
             m.release()
             m = r
         }
-        if (alignStars) m = alignToFirst(m)
         // Hot pixels: isolated single-pixel spikes far above their 3x3 median
         val med = Mat()
         Imgproc.medianBlur(m, med, 3)
@@ -71,6 +77,11 @@ class AstroStack(private val maxEdge: Int, private val alignStars: Boolean = fal
         med.copyTo(m, mask)
         med.release(); d.release(); dm.release(); mask.release(); ch.forEach { it.release() }
 
+        if (alignStars) {
+            addTwoZone(m)
+            count++
+            return
+        }
         val f32 = Mat()
         m.convertTo(f32, CvType.CV_32FC3)
         m.release()
@@ -84,6 +95,116 @@ class AstroStack(private val maxEdge: Int, private val alignStars: Boolean = fal
             f32.release()
         }
         count++
+    }
+
+    private fun accumulate(img: Mat, sumC: Mat?, gs: Mat?, gs2: Mat?): Triple<Mat, Mat, Mat> {
+        val f = Mat()
+        img.convertTo(f, CvType.CV_32FC3)
+        val g = Mat()
+        Imgproc.cvtColor(f, g, Imgproc.COLOR_BGR2GRAY)
+        val g2 = g.mul(g)
+        return if (sumC == null || gs == null || gs2 == null) {
+            Triple(f, g, g2)
+        } else {
+            Core.add(sumC, f, sumC)
+            Core.add(gs, g, gs)
+            Core.add(gs2, g2, gs2)
+            f.release(); g.release(); g2.release()
+            Triple(sumC, gs, gs2)
+        }
+    }
+
+    private fun addTwoZone(m: Mat) {
+        val aligned = alignToFirst(m.clone())
+        val b = accumulate(m, sumB, gB, gB2)
+        sumB = b.first; gB = b.second; gB2 = b.third
+        val a = accumulate(aligned, sumA, gA, gA2)
+        sumA = a.first; gA = a.second; gA2 = a.third
+        aligned.release()
+        m.release()
+    }
+
+    /**
+     * Sky/land split for star-aligned stacking: where star-aligned frames agree better (stars) it's sky,
+     * where as-shot frames agree better (ridges, trees, houses) it's land. Per column, everything below
+     * the first land is land, so the mountain always comes from the sharp as-shot stack.
+     */
+    private fun skyMask(w: Int, h: Int): Mat {
+        val n = count.toDouble()
+        fun meanVar(s: Mat, s2: Mat): Pair<Mat, Mat> {
+            val m = Mat()
+            s.convertTo(m, CvType.CV_32F, 1 / n)
+            val e2 = Mat()
+            s2.convertTo(e2, CvType.CV_32F, 1 / n)
+            val v = Mat()
+            Core.subtract(e2, m.mul(m), v)
+            e2.release()
+            return m to v
+        }
+        val (mA, vA) = meanVar(gA!!, gA2!!)
+        val (mB, vB) = meanVar(gB!!, gB2!!)
+        val sw = (w / 4).coerceAtLeast(16)
+        val sh = (h / 4).coerceAtLeast(16)
+        fun small(x: Mat): Mat {
+            val o = Mat()
+            Imgproc.resize(x, o, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            x.release()
+            return o
+        }
+        val smA = small(mA); val smB = small(mB); val svA = small(vA); val svB = small(vB)
+        val k = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0))
+        val tA = Mat(); val tB = Mat()
+        Imgproc.morphologyEx(smA, tA, Imgproc.MORPH_TOPHAT, k)
+        Imgproc.morphologyEx(smB, tB, Imgproc.MORPH_TOPHAT, k)
+        val t = Mat()
+        Core.max(tA, tB, t)
+        val n2 = sw * sh
+        val ta = FloatArray(n2); t.get(0, 0, ta)
+        val va = FloatArray(n2); svA.get(0, 0, va)
+        val vb = FloatArray(n2); svB.get(0, 0, vb)
+        listOf(smA, smB, svA, svB, tA, tB, t).forEach { it.release() }
+        val sorted = ta.copyOf(); sorted.sort()
+        val thr = sorted[(n2 * 0.99).toInt().coerceAtMost(n2 - 1)]
+        val sky = FloatArray(n2)
+        val land = FloatArray(n2)
+        for (i in 0 until n2) if (ta[i] > thr) {
+            if (va[i] < vb[i]) sky[i] = 1f else land[i] = 1f
+        }
+        val ds = Mat(sh, sw, CvType.CV_32F); ds.put(0, 0, sky)
+        val dl = Mat(sh, sw, CvType.CV_32F); dl.put(0, 0, land)
+        Imgproc.GaussianBlur(ds, ds, Size(0.0, 0.0), 7.5)
+        Imgproc.GaussianBlur(dl, dl, Size(0.0, 0.0), 7.5)
+        ds.get(0, 0, sky); dl.get(0, 0, land)
+        ds.release(); dl.release()
+        // first land row per column
+        val hor = FloatArray(sw) { Float.NaN }
+        val margin = (sw * 0.03).toInt()
+        for (x in margin until sw - margin) {
+            var y0 = sh
+            for (y in 0 until sh) {
+                val i = y * sw + x
+                if (land[i] > sky[i] && sky[i] + land[i] > 1e-4f) { y0 = y; break }
+            }
+            hor[x] = y0.toFloat()
+        }
+        for (x in 0 until margin) hor[x] = hor[margin]
+        for (x in sw - margin until sw) hor[x] = hor[sw - margin - 1]
+        val win = (sw * 0.036).toInt().coerceAtLeast(2)
+        val smooth = FloatArray(sw) { x ->
+            val a = hor.copyOfRange((x - win).coerceAtLeast(0), (x + win).coerceAtMost(sw))
+            a.sort(); a[a.size / 2]
+        }
+        // full-res mask: 1 above the horizon (sky), 0 below; ridge itself stays in the sharp land stack
+        val pad = h * 0.006f
+        val full = FloatArray(w * h)
+        for (x in 0 until w) {
+            val hy = (smooth[(x * sw / w).coerceIn(0, sw - 1)] * h / sh - pad).toInt().coerceIn(0, h)
+            for (y in 0 until hy) full[y * w + x] = 1f
+        }
+        val mask = Mat(h, w, CvType.CV_32F)
+        mask.put(0, 0, full)
+        Imgproc.GaussianBlur(mask, mask, Size(0.0, 0.0), 5.0)
+        return mask
     }
 
     /** Separate shots taken minutes apart: shift each so its stars sit on the first shot's stars (sky = top 55%). */
@@ -122,6 +243,27 @@ class AstroStack(private val maxEdge: Int, private val alignStars: Boolean = fal
 
     /** Average in 0..1 (BGR, float). */
     fun result(): Mat {
+        if (alignStars) {
+            val a = sumA ?: throw IllegalStateException("no frames")
+            val b = sumB!!
+            val mb = Mat()
+            b.convertTo(mb, CvType.CV_32FC3, 1.0 / (count * 255.0))
+            if (count < 2) return mb
+            val ma = Mat()
+            a.convertTo(ma, CvType.CV_32FC3, 1.0 / (count * 255.0))
+            val mask = skyMask(ma.cols(), ma.rows())
+            val inv = Mat()
+            mask.convertTo(inv, CvType.CV_32F, -1.0, 1.0)
+            val m3 = Mat(); val i3 = Mat()
+            Core.merge(listOf(mask, mask, mask), m3)
+            Core.merge(listOf(inv, inv, inv), i3)
+            mask.release(); inv.release()
+            val out = ma.mul(m3)
+            val lb = mb.mul(i3)
+            Core.add(out, lb, out)
+            listOf(ma, mb, m3, i3, lb).forEach { it.release() }
+            return out
+        }
         val s = sum ?: throw IllegalStateException("no frames")
         val out = Mat()
         val mx = max
@@ -135,6 +277,7 @@ class AstroStack(private val maxEdge: Int, private val alignStars: Boolean = fal
     }
 
     fun release() {
+        listOf(sumA, sumB, gA, gA2, gB, gB2).forEach { it?.release() }
         refSky?.release()
         window?.release()
         sum?.release()
@@ -199,7 +342,8 @@ object Astro {
         val avg = chMed.average()
         val c0 = max(med - 2.8 * mad * p.clip, 0.0)
         for (i in 0 until 3) {
-            val g = (avg / chMed[i]).coerceIn(0.6, 1.6)
+            // Half-strength neutralisation: removes sodium/green casts but keeps the natural night-blue
+            val g = kotlin.math.sqrt((avg / chMed[i]).coerceIn(0.6, 1.6))
             // x = (S*g - c0) / (1 - c0), clipped at 0
             ch[i].convertTo(ch[i], CvType.CV_32F, g / (1 - c0), -c0 / (1 - c0))
             Imgproc.threshold(ch[i], ch[i], 0.0, 0.0, Imgproc.THRESH_TOZERO)

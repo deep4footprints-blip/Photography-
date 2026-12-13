@@ -176,7 +176,7 @@ class CameraController(private val context: Context) {
     private var lat: Double? = null
 
     // Stars mode
-    var astroSeconds by mutableIntStateOf(30)
+    var astroSeconds by mutableIntStateOf(60)
     var astroFocus by mutableFloatStateOf(0f)
     private var astroCapturing = false
     private var nrModes: IntArray? = null
@@ -190,13 +190,14 @@ class CameraController(private val context: Context) {
         if (!proSupported || r == null) return AstroPlan(0L, 0, (astroSeconds * 2 / 3).coerceIn(12, 40), false)
         val exp = minOf(r.upper, 4_000_000_000L)
         val wantIso = when {
-            exp >= 1_000_000_000L -> 1600
-            exp >= 500_000_000L -> 3200
-            else -> 6400
+            exp >= 2_000_000_000L -> 1600
+            exp >= 1_000_000_000L -> 3200
+            exp >= 500_000_000L -> 6400
+            else -> 12800
         }
         val ir = isoRange
         val iso = if (ir != null) wantIso.coerceIn(ir.lower, ir.upper) else wantIso
-        val frames = kotlin.math.ceil(astroSeconds * 1e9 / exp).toInt().coerceIn(6, 40)
+        val frames = kotlin.math.ceil(astroSeconds * 1e9 / exp).toInt().coerceIn(6, 90)
         return AstroPlan(exp, iso, frames, true)
     }
 
@@ -762,37 +763,72 @@ class CameraController(private val context: Context) {
         return save(out, tag)
     }
 
+    private fun bar(frac: Double): String {
+        val n = (frac.coerceIn(0.0, 1.0) * 12).roundToInt()
+        return "▰".repeat(n) + "▱".repeat(12 - n)
+    }
+
+    private fun mmss(sec: Long): String = String.format(java.util.Locale.US, "%d:%02d", sec / 60, sec % 60)
+
     private suspend fun captureStars(progress: (String) -> Unit): Shot? {
         val plan = astroPlan()
         val stack = AstroStack(3200)
         var dropped = 0
+        var done = 0
+        var current = 1
+        val start = System.currentTimeMillis()
+        var estPerFrameMs = (maxOf(plan.expNs, 250_000_000L) / 1_000_000L) + 400L
+        val expTxt = if (plan.manual) "${String.format(java.util.Locale.US, "%.1f", plan.expNs / 1e9)} s each, ISO ${plan.iso}" else "auto exposure"
         astroCapturing = true
         applyManual()
         try {
-            if (plan.manual) delay(plan.expNs / 1_000_000L * 2 + 400)
-            val perFrame = maxOf(plan.expNs, 250_000_000L) + 300_000_000L
-            for (i in 1..plan.frames) {
-                val left = ((plan.frames - i + 1) * perFrame / 1e9).roundToInt()
-                progress("✦ Star frame $i/${plan.frames} · ~${left}s left\nDon't touch the phone")
-                var shakeMax = 0f
-                val f = coroutineScope {
-                    val watch = launch {
-                        while (isActive) {
-                            shakeMax = maxOf(shakeMax, shakeProbe())
-                            delay(40)
+            coroutineScope {
+                // Smooth status: ticks 4x a second, re-estimates time per frame from real captures
+                val ticker = launch {
+                    while (isActive) {
+                        val elapsed = (System.currentTimeMillis() - start) / 1000
+                        val leftMs = (plan.frames - done) * estPerFrameMs - (System.currentTimeMillis() - start - done * estPerFrameMs).coerceIn(0, estPerFrameMs)
+                        val left = (leftMs / 1000).coerceAtLeast(0)
+                        progress(
+                            "✦ Stars  ${bar(done.toDouble() / plan.frames)}\n" +
+                                "Frame $current of ${plan.frames} · $expTxt\n" +
+                                "Elapsed ${mmss(elapsed)} · about ${mmss(left)} left" +
+                                (if (dropped > 0) " · $dropped shaky dropped" else "") +
+                                "\nDon't touch the phone"
+                        )
+                        delay(250)
+                    }
+                }
+                try {
+                    if (plan.manual) delay(plan.expNs / 1_000_000L * 2 + 400)
+                    val loopStart = System.currentTimeMillis()
+                    for (i in 1..plan.frames) {
+                        current = i
+                        var shakeMax = 0f
+                        val f = coroutineScope {
+                            val watch = launch {
+                                while (isActive) {
+                                    shakeMax = maxOf(shakeMax, shakeProbe())
+                                    delay(40)
+                                }
+                            }
+                            try {
+                                captureFrame()
+                            } finally {
+                                watch.cancel()
+                            }
                         }
+                        done = i
+                        estPerFrameMs = (System.currentTimeMillis() - loopStart) / i
+                        if (shakeMax > 0.12f && stack.count > 0) {
+                            dropped++
+                            continue
+                        }
+                        withContext(Dispatchers.Default) { stack.add(f) }
                     }
-                    try {
-                        captureFrame()
-                    } finally {
-                        watch.cancel()
-                    }
+                } finally {
+                    ticker.cancel()
                 }
-                if (shakeMax > 0.12f && stack.count > 0) {
-                    dropped++
-                    continue
-                }
-                withContext(Dispatchers.Default) { stack.add(f) }
             }
         } finally {
             astroCapturing = false
@@ -800,6 +836,14 @@ class CameraController(private val context: Context) {
         }
         if (stack.count == 0) return null
         val used = stack.count
+        val hero = developStars(stack, "STARS", progress) ?: return null
+        val how = "Stars · $used frames" + (if (dropped > 0) " ($dropped shaky dropped)" else "") +
+            " · 4 looks saved: Natural, Clear sky, Dramatic, Cinematic"
+        return Shot(hero, false, how)
+    }
+
+    /** Develops the 4 looks from a filled stack; returns the Dramatic one. */
+    private suspend fun developStars(stack: AstroStack, tag: String, progress: (String) -> Unit): Uri? {
         progress("Developing 4 star looks…")
         val uris = withContext(Dispatchers.Default) {
             val s = stack.result()
@@ -808,15 +852,37 @@ class CameraController(private val context: Context) {
                 val o = Astro.develop(s, st)
                 val bytes = Stacker.encodeJpeg(o, 95)
                 o.release()
-                Store.saveJpeg(context, bytes, Store.newName("STARS_${st.ordinal + 1}_${st.name}"))
+                Store.saveJpeg(context, bytes, Store.newName("${tag}_${st.ordinal + 1}_${st.name}"))
             }
             s.release()
             list
         }
-        val hero = uris.getOrNull(AstroStyle.DRAMATIC.ordinal) ?: uris.firstOrNull() ?: return null
-        val how = "Stars · $used frames" + (if (dropped > 0) " ($dropped shaky frames dropped)" else "") +
-            " · 4 looks saved: Natural, Clear sky, Dramatic, Cinematic"
-        return Shot(hero, false, how)
+        return uris.getOrNull(AstroStyle.DRAMATIC.ordinal) ?: uris.firstOrNull()
+    }
+
+    /**
+     * Develops night-sky photos taken in the phone's own Pro mode (which can expose up to 30 s).
+     * One photo: developed as is. Several: stars aligned to the first shot, then averaged (less noise).
+     */
+    suspend fun developImported(uris: List<Uri>, progress: (String) -> Unit): Shot? {
+        if (uris.isEmpty()) return null
+        val stack = AstroStack(4096, alignStars = uris.size > 1)
+        for ((i, u) in uris.withIndex()) {
+            progress("Reading photo ${i + 1} of ${uris.size}…")
+            withContext(Dispatchers.Default) {
+                val bytes = context.contentResolver.openInputStream(u)?.use { it.readBytes() }
+                if (bytes != null) {
+                    val rot = runCatching {
+                        androidx.exifinterface.media.ExifInterface(java.io.ByteArrayInputStream(bytes)).rotationDegrees
+                    }.getOrDefault(0)
+                    stack.add(Frame(bytes, rot))
+                }
+            }
+        }
+        if (stack.count == 0) return null
+        val n = stack.count
+        val hero = developStars(stack, "STARS_PRO", progress) ?: return null
+        return Shot(hero, false, "Developed $n Pro-mode photo${if (n > 1) "s (stars aligned + stacked)" else ""} · 4 looks saved")
     }
 
     private suspend fun captureHdr(progress: (String) -> Unit, straighten: Float, tag: String): Uri? {

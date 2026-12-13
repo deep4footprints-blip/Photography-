@@ -206,6 +206,28 @@ fun CameraScreen(
         }
     }
 
+    val developPro: (List<Uri>) -> Unit = dev@{ uris ->
+        if (busy != null) return@dev
+        scope.launch {
+            try {
+                busy = "Developing…"
+                val shot = cc.developImported(uris) { msg -> busy = msg }
+                busy = null
+                if (shot != null) {
+                    Store.putMeta(ctx, shot.uri, 0f, "STARS")
+                    onShot(shot.uri)
+                    review = Review(shot.uri, listOf(shot.how, "Open Photos to see all 4 looks"), true)
+                } else {
+                    cc.message = "Couldn't read those photos."
+                }
+            } catch (e: Throwable) {
+                cc.message = "Develop failed: ${e.message}"
+            } finally {
+                busy = null
+            }
+        }
+    }
+
     LaunchedEffect(Unit) { shutter.collect { shoot() } }
     LaunchedEffect(flashBlack) { if (flashBlack) { delay(90); flashBlack = false } }
     LaunchedEffect(review) { if (review != null) { delay(7000); review = null } }
@@ -408,7 +430,7 @@ fun CameraScreen(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator(color = Amber)
                         Spacer(Modifier.height(12.dp))
-                        Text(busy ?: "", color = Color.White, fontSize = 16.sp)
+                        Text(busy ?: "", color = Color.White, fontSize = 15.sp, textAlign = TextAlign.Center, lineHeight = 22.sp)
                     }
                 }
             }
@@ -434,7 +456,7 @@ fun CameraScreen(
                 )
                 when (cc.mode) {
                     Mode.PRO -> ProPanel(cc)
-                    Mode.STARS -> StarsPanel(cc)
+                    Mode.STARS -> StarsPanel(cc) { uris -> developPro(uris) }
                     else -> EvRow(cc)
                 }
             }
@@ -577,20 +599,67 @@ private fun ProPanel(cc: CameraController) {
     }
 }
 
+private fun openPhoneCamera(ctx: android.content.Context) {
+    val pm = ctx.packageManager
+    val launch = listOf("com.oplus.camera", "com.oneplus.camera", "com.android.camera")
+        .firstNotNullOfOrNull { pm.getLaunchIntentForPackage(it) }
+        ?: android.content.Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+    runCatching { ctx.startActivity(launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
+}
+
 @Composable
-private fun StarsPanel(cc: CameraController) {
+private fun StarsPanel(cc: CameraController, onDevelop: (List<Uri>) -> Unit) {
+    val ctx = LocalContext.current
     val plan = cc.astroPlan()
+    val picker = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia(10)
+    ) { uris -> if (uris.isNotEmpty()) onDevelop(uris) }
+    val maxExp = cc.shutterRange?.upper
+    val limited = maxExp == null || maxExp < 2_000_000_000L
     Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Length", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(58.dp))
-            listOf(15 to "15 s", 30 to "30 s", 45 to "45 s").forEach { (sec, label) ->
+        // ---- Best route on phones that cap apps' exposure (most OnePlus/Samsung)
+        Column(
+            Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(RoundedCornerShape(12.dp))
+                .background(if (limited) Color(0xFF2A1F00) else Color(0xFF151515)).padding(10.dp)
+        ) {
+            Text(
+                if (limited) "★ Best stars: shoot in OnePlus Pro mode, develop here" else "★ Pro-mode route (often still the best)",
+                color = Amber, fontSize = 13.sp, fontWeight = FontWeight.Bold
+            )
+            if (maxExp != null) {
+                Text(
+                    "This phone lets apps expose at most ${shutterLabel(maxExp)} per frame; its own Pro mode goes to 30 s.",
+                    color = Color.White, fontSize = 11.sp
+                )
+            }
+            Text(
+                "Pro mode: 1x lens · Shutter 20 s · ISO 1600 (3200 if moon down) · Focus ∞ · WB 4000K · 12.5MP (not 50MP) · 3 s timer · phone resting still · no lamps in frame. Take 3–5 shots without moving the phone.",
+                color = Color(0xFFDDDDDD), fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp)
+            )
+            Row(Modifier.padding(top = 6.dp)) {
+                Pill("📷 Open phone camera") { openPhoneCamera(ctx) }
+                Pill("✨ Develop Pro photos", true) {
+                    picker.launch(
+                        androidx.activity.result.PickVisualMediaRequest(
+                            androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly
+                        )
+                    )
+                }
+            }
+            Text("Pick 1 shot, or several of the same scene to stack them (less noise).", color = Muted, fontSize = 10.sp)
+        }
+
+        // ---- In-app capture
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
+            Text("In-app", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(58.dp))
+            listOf(30 to "30 s", 60 to "1 min", 120 to "2 min", 180 to "3 min").forEach { (sec, label) ->
                 Pill(label, cc.astroSeconds == sec) { cc.astroSeconds = sec }
             }
         }
         Text(
             if (plan.manual) "${shutterLabel(plan.expNs)} × ${plan.frames} frames · ISO ${plan.iso} · stacked + denoised"
-            else "This phone won't give apps long manual exposures, so Lumen will stack ${plan.frames} auto frames (fewer stars).",
-            color = Amber, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp)
+            else "No manual exposure for apps here: Lumen will stack ${plan.frames} auto frames (weak for stars).",
+            color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 2.dp)
         )
         Text(cc.skyStatus(), color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp))
         if (cc.minFocus > 0f) {
@@ -606,12 +675,7 @@ private fun StarsPanel(cc: CameraController) {
                 )
                 Pill("Reset") { cc.astroFocus = 0f; cc.applyManual() }
             }
-            Text("If stars look like soft blobs, nudge focus slightly right and shoot again.", color = Muted, fontSize = 11.sp)
         }
-        Text(
-            "Rest the phone on a rock, wall or bag, point at the sky, press the shutter, then hands off. A 3 s timer starts automatically.",
-            color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 2.dp)
-        )
     }
 }
 

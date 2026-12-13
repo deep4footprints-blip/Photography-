@@ -184,10 +184,17 @@ object Astro {
         // 2. Neutral sky colour: equalise channel medians of background-level pixels
         val ch = ArrayList<Mat>()
         Core.split(stack, ch)
+        // Only background-level pixels (sky glow), so snow, lamps and stars don't tint the correction
+        val lAll = gray(stack)
+        val lSample = sampleFloats(lAll)
+        lAll.release()
         val chMed = ch.map { c ->
             val v = sampleFloats(c)
-            v.sort()
-            v[v.size / 2].toDouble().coerceAtLeast(1e-4)
+            val bg = ArrayList<Float>()
+            for (i in v.indices) if (kotlin.math.abs(lSample[i] - med) < mad) bg += v[i]
+            val arr = if (bg.size > 100) bg.toFloatArray() else v
+            arr.sort()
+            arr[arr.size / 2].toDouble().coerceAtLeast(1e-4)
         }
         val avg = chMed.average()
         val c0 = max(med - 2.8 * mad * p.clip, 0.0)

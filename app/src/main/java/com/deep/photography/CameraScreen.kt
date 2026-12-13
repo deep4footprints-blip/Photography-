@@ -633,7 +633,7 @@ private fun StarsPanel(cc: CameraController, onDevelop: (List<Uri>) -> Unit) {
                 )
             }
             Text(
-                "Pro mode: 1x lens · Shutter 20 s · ISO 1600 (3200 if moon down) · Focus ∞ · WB 4000K · 12.5MP (not 50MP) · 3 s timer · phone resting still · no lamps in frame. Take 3–5 shots without moving the phone.",
+                "Pro mode: 1x lens · Shutter 15 s (longer = star streaks) · ISO 3200 · Focus ∞ · WB 4000K · 12.5MP (not 50MP) · 3 s timer · phone resting still · no lamps in frame. Take 4–6 identical shots without moving the phone, then develop them together.",
                 color = Color(0xFFDDDDDD), fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp)
             )
             Row(Modifier.padding(top = 6.dp)) {

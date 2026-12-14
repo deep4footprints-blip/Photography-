@@ -255,7 +255,16 @@ class NightStack {
         lastAlign = "${from.size}/${tiles.size} sky tiles"
         if (from.size >= 3) {
             val m = Calib3d.estimateAffinePartial2D(MatOfPoint2f(*from.toTypedArray()), MatOfPoint2f(*to.toTypedArray()))
-            if (!m.empty()) return m
+            if (!m.empty()) {
+                // stars only drift and rotate: drop any fitted scale, re-centre the translation
+                val ang = kotlin.math.atan2(m.get(1, 0)[0], m.get(0, 0)[0])
+                val c = kotlin.math.cos(ang); val sn = kotlin.math.sin(ang)
+                val fx = from.sumOf { it.x } / from.size; val fy = from.sumOf { it.y } / from.size
+                val tx = to.sumOf { it.x } / to.size; val ty = to.sumOf { it.y } / to.size
+                m.put(0, 0, c, -sn, tx - (c * fx - sn * fy))
+                m.put(1, 0, sn, c, ty - (sn * fx + c * fy))
+                return m
+            }
         }
         if (from.isNotEmpty()) {
             val dx = Cv.median(FloatArray(from.size) { (from[it].x - to[it].x).toFloat() }).toDouble()
